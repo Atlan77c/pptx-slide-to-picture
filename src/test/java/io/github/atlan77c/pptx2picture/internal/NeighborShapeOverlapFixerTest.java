@@ -281,7 +281,7 @@ class NeighborShapeOverlapFixerTest {
                     "precondition : le texte doit deborder de sa PROPRE ancre (motif vise par ce test)");
 
             item.getTextParagraphs().get(0).setLineSpacing(100.0 * 0.85);
-            item.getTextParagraphs().get(0).getTextRuns().get(0).setFontSize(20.0 * 0.25);
+            item.getTextParagraphs().get(0).getTextRuns().get(0).setFontSize(20.0 * 0.80);
             double minPossibleHeight = item.getTextHeight(graphics);
 
             item.getTextParagraphs().get(0).setLineSpacing(100.0);
@@ -368,7 +368,7 @@ class NeighborShapeOverlapFixerTest {
         //
         // La position de la forme voisine est calibree a partir de DEUX mesures reelles
         // (taille d'origine, puis taille au maximum de ce que NeighborShapeOverlapFixer
-        // peut atteindre en combinant interligne a 85% et police a 25%) plutot que de
+        // peut atteindre en combinant interligne a 85% et police a 80%) plutot que de
         // coordonnees fixes, pour rester deterministe quelle que soit la police
         // effectivement resolue sur la machine d'execution.
         Rectangle2D anchor = new Rectangle2D.Double(0, 100, 300, 2000);
@@ -381,7 +381,7 @@ class NeighborShapeOverlapFixerTest {
             double fullHeight = box.getTextHeight(graphics);
 
             setAllLineSpacing(box, 100.0 * 0.85);
-            setAllFontSizes(box, 20.0 * 0.25);
+            setAllFontSizes(box, 20.0 * 0.80);
             double minPossibleHeight = box.getTextHeight(graphics);
 
             // Restaure l'etat d'origine avant l'appel reel au correctif.
@@ -539,7 +539,7 @@ class NeighborShapeOverlapFixerTest {
             double fullHeight = box.getTextHeight(graphics);
 
             setAllLineSpacing(box, 100.0 * 0.85);
-            setAllFontSizes(box, 20.0 * 0.25);
+            setAllFontSizes(box, 20.0 * 0.80);
             double minPossibleHeight = box.getTextHeight(graphics);
 
             setAllLineSpacing(box, 100.0);

@@ -1,6 +1,7 @@
 package io.github.atlan77c.pptx2picture.internal;
 
 import org.apache.poi.sl.usermodel.ShapeType;
+import org.apache.poi.sl.usermodel.TextParagraph;
 import org.apache.poi.sl.usermodel.TextShape;
 import org.apache.poi.sl.usermodel.VerticalAlignment;
 import org.apache.poi.xslf.model.PropertyFetcher;
@@ -805,7 +806,7 @@ public final class OverflowAwareTextFitter {
 
         for (XSLFShape shape : allTextShapes) {
             XSLFTextShape ts = (XSLFTextShape) shape;
-            TextShape.TextAutofit autofit = ts.getTextAutofit();
+            TextShape.TextAutofit autofit = effectiveAutofit(ts);
             // NORMAL et SHAPE partagent la meme logique : PowerPoint ne montre jamais
             // de debordement reel pour ces deux modes, donc tout debordement mesure ici
             // est un artefact du calcul de metriques Java2D (jamais une intention de
@@ -866,7 +867,8 @@ public final class OverflowAwareTextFitter {
             // ailleurs aucun probleme vertical. S'applique a toute forme non exemptee plus
             // haut (sommaire), quel que soit son autofit, et seulement si le retour a la
             // ligne est actif.
-            if (ts.getWordWrap() && isWrapMarginUnstable(ts, anchor, graphics)) {
+            if (ts.getWordWrap() && !SmartArtDrawingExpander.isExpandedShape(ts)
+                    && isWrapMarginUnstable(ts, anchor, graphics)) {
                 Map<XSLFTextRun, Double> wrapBaseline = captureBaselineFontSizes(ts);
                 if (!wrapBaseline.isEmpty()) {
                     double wFactor = 1.0;
@@ -933,7 +935,24 @@ public final class OverflowAwareTextFitter {
                         continue;
                     }
 
-                    double initialTextHeight = visibleMeasurer != null ? visibleMeasurer.height() : ts.getTextHeight(graphics);
+                    double initialTextHeight = visibleMeasurer != null ? visibleMeasurer.height() : measureTextHeightSafely(ts, graphics);
+                    if (Double.isNaN(initialTextHeight)) {
+                        continue; // mesure impossible (bug JDK de justification) : forme laissee telle quelle
+                    }
+
+                    // Garde-fou "hauteur declaree" : le texte mesure deborde de la boite, mais la
+                    // hauteur calculee a partir des tailles/interlignes/espacements DECLARES tient
+                    // dedans -> le debordement vient de la surestimation Java2D, pas du fichier :
+                    // PowerPoint n'affiche aucun debordement. On ne retrecit PAS la police (les
+                    // elements poses a la main a cote du texte - images, coches - resteraient
+                    // desalignes) : on recale seulement l'interligne sur la hauteur declaree.
+                    double declaredHeight = estimateDeclaredTextHeight(ts);
+                    if (declaredHeight > 0 && declaredHeight <= anchor.getHeight()
+                            && initialTextHeight > anchor.getHeight()) {
+                        calibrateToDeclaredHeight(ts, graphics, declaredHeight, 55.0);
+                        CALIBRATED_TO_DECLARED.add(ts);
+                        continue;
+                    }
                     VerticalAlignment valign = ts.getVerticalAlignment();
                     List<Rectangle2D> overflowZones = computeOverflowZones(anchor, initialTextHeight, valign);
                     XSLFShape collidingShape = overflowZones.isEmpty() ? null : findCollidingShape(overflowZones, ts, allTextShapes);
@@ -950,6 +969,22 @@ public final class OverflowAwareTextFitter {
                     }
                 }
 
+                // autofit = SHAPE (spAutoFit) : PowerPoint redimensionne la BOITE, jamais la police,
+                // et la hauteur enregistree dans le fichier est la hauteur reelle du texte. Un
+                // debordement mesure est donc une surestimation Java2D : on ne retrecit pas la
+                // police (les elements poses a la main a cote du texte resteraient desalignes),
+                // on recale seulement l'interligne sur la hauteur de la boite (plancher 70 %).
+                if (!forced && autofit == TextShape.TextAutofit.SHAPE) {
+                    double h0 = measureTextHeightSafely(ts, graphics);
+                    if (Double.isNaN(h0) || h0 <= anchor.getHeight() * SAFETY_MARGIN) {
+                        continue;
+                    }
+                    calibrateToDeclaredHeight(ts, graphics, anchor.getHeight(), 65.0);
+                    CALIBRATED_TO_DECLARED.add(ts);
+                    count++;
+                    continue;
+                }
+
                 Map<XSLFTextRun, Double> baseline = captureBaselineFontSizes(ts);
                 if (baseline.isEmpty()) {
                     continue; // tailles heritees du theme/layout, non modifiables ici
@@ -957,7 +992,7 @@ public final class OverflowAwareTextFitter {
 
                 double factor = 1.0;
                 int iter = 0;
-                double textHeight = visibleMeasurer != null ? visibleMeasurer.height() : ts.getTextHeight(graphics);
+                double textHeight = visibleMeasurer != null ? visibleMeasurer.height() : measureTextHeightSafely(ts, graphics);
                 boolean didShrink = false;
                 double targetHeight = anchor.getHeight() * SAFETY_MARGIN;
 
@@ -966,7 +1001,7 @@ public final class OverflowAwareTextFitter {
                     for (Map.Entry<XSLFTextRun, Double> e : baseline.entrySet()) {
                         e.getKey().setFontSize(Math.max(1.0, e.getValue() * factor));
                     }
-                    textHeight = visibleMeasurer != null ? visibleMeasurer.height() : ts.getTextHeight(graphics);
+                    textHeight = visibleMeasurer != null ? visibleMeasurer.height() : measureTextHeightSafely(ts, graphics);
                     iter++;
                     didShrink = true;
                 }
@@ -992,7 +1027,10 @@ public final class OverflowAwareTextFitter {
                     factor = 1.0;
                     iter = 0;
                     didShrink = false;
-                    textHeight = visibleMeasurer != null ? visibleMeasurer.height() : ts.getTextHeight(graphics);
+                    textHeight = visibleMeasurer != null ? visibleMeasurer.height() : measureTextHeightSafely(ts, graphics);
+                    if (Double.isNaN(textHeight)) {
+                        continue; // mesure impossible : taille d'origine deja restauree ci-dessus
+                    }
                     List<Rectangle2D> zones = computeOverflowZones(anchor, textHeight, valign);
                     boolean stillColliding = !zones.isEmpty() && findCollidingShape(zones, ts, allTextShapes) != null;
 
@@ -1001,7 +1039,7 @@ public final class OverflowAwareTextFitter {
                         for (Map.Entry<XSLFTextRun, Double> e : baseline.entrySet()) {
                             e.getKey().setFontSize(Math.max(1.0, e.getValue() * factor));
                         }
-                        textHeight = visibleMeasurer != null ? visibleMeasurer.height() : ts.getTextHeight(graphics);
+                        textHeight = visibleMeasurer != null ? visibleMeasurer.height() : measureTextHeightSafely(ts, graphics);
                         zones = computeOverflowZones(anchor, textHeight, valign);
                         stillColliding = !zones.isEmpty() && findCollidingShape(zones, ts, allTextShapes) != null;
                         iter++;
@@ -1110,16 +1148,231 @@ public final class OverflowAwareTextFitter {
      * l'historique de cette decision.
      */
     static boolean isWrapMarginUnstable(XSLFTextShape ts, Rectangle2D anchor, Graphics2D graphics) {
-        double fullWidthHeight = ts.getTextHeight(graphics);
+        double fullWidthHeight = measureTextHeightSafely(ts, graphics);
         double reducedWidth = anchor.getWidth() * WIDTH_SAFETY_MARGIN - maxBoldWidthPremium(ts, graphics);
         if (reducedWidth < 1.0) {
             reducedWidth = 1.0;
         }
         Rectangle2D reduced = new Rectangle2D.Double(anchor.getX(), anchor.getY(), reducedWidth, anchor.getHeight());
+        double reducedWidthHeight;
         ts.setAnchor(reduced);
-        double reducedWidthHeight = ts.getTextHeight(graphics);
-        ts.setAnchor(anchor);
+        try {
+            reducedWidthHeight = measureTextHeightSafely(ts, graphics);
+        } finally {
+            ts.setAnchor(anchor);
+        }
+        if (Double.isNaN(fullWidthHeight) || Double.isNaN(reducedWidthHeight)) {
+            // Mesure impossible (voir measureTextHeightSafely) : on ne peut rien conclure,
+            // donc la marge n'est PAS declaree instable (aucun retrecissement applique).
+            return false;
+        }
         return reducedWidthHeight > fullWidthHeight + 0.01;
+    }
+
+        // ---------------------------------------------------------------------------------
+    // Garde-fou "hauteur declaree" (noAutofit) - 2026-10-03
+    // ---------------------------------------------------------------------------------
+
+    /**
+     * Formes {@code noAutofit} dont l'interligne a ete recale sur la hauteur DECLAREE
+     * (voir {@link #calibrateToDeclaredHeight}) : {@link NeighborShapeOverlapFixer} ne les
+     * retouche plus (sinon il re-reduirait la police pour un chevauchement d'ancres qui
+     * est voulu par l'auteur).
+     */
+    private static final Set<XSLFTextShape> CALIBRATED_TO_DECLARED =
+            java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>()));
+
+    static boolean isCalibratedToDeclared(XSLFTextShape ts) {
+        return CALIBRATED_TO_DECLARED.contains(ts);
+    }
+
+    /**
+     * Nombre de lignes estime d'un paragraphe (retour a la ligne, largeur moyenne d'un
+     * caractere : 0,46 em, 0,50 em en gras) - sans quoi un paragraphe long serait compte
+     * pour une seule ligne.
+     */
+    private static int estimateLineCount(XSLFTextShape ts, XSLFTextParagraph para, double fs) {
+        double availWidth = ts.getAnchor().getWidth() - ts.getLeftInset() - ts.getRightInset()
+                - Math.max(0, para.getLeftMargin() != null ? para.getLeftMargin() : 0);
+        double textWidth = 0;
+        for (XSLFTextRun run : para.getTextRuns()) {
+            String raw = run.getRawText();
+            if (raw == null) {
+                continue;
+            }
+            Double size = run.getFontSize();
+            textWidth += raw.trim().length() * (size != null ? size : fs) * (run.isBold() ? 0.50 : 0.46);
+        }
+        return availWidth > 0 ? Math.max(1, (int) Math.ceil(textWidth / availWidth)) : 1;
+    }
+
+    /**
+     * Hauteur du bloc de texte calculee a partir des seules tailles de police,
+     * interlignes et espacements DECLARES dans le fichier (retour a la ligne estime, hauteur de ligne = 1,2 x la police, interligne en % jamais
+     * inferieur a 100 % pour rester prudent), insets haut/bas compris. C'est une
+     * estimation independante des metriques Java2D, dont la surestimation est
+     * documentee plus haut ; sert uniquement a decider si un debordement MESURE est
+     * plausible dans PowerPoint. Renvoie {@code -1} si non estimable.
+     */
+    static double estimateDeclaredTextHeight(XSLFTextShape ts) {
+        List<XSLFTextParagraph> paragraphs = ts.getTextParagraphs();
+        if (paragraphs.isEmpty()) {
+            return -1;
+        }
+        double total = ts.getTopInset() + ts.getBottomInset();
+        for (int i = 0; i < paragraphs.size(); i++) {
+            XSLFTextParagraph para = paragraphs.get(i);
+            double fs = 0;
+            for (XSLFTextRun run : para.getTextRuns()) {
+                String raw = run.getRawText();
+                if (raw == null || raw.trim().isEmpty()) {
+                    continue;
+                }
+                Double size = run.getFontSize();
+                fs = Math.max(fs, size != null ? size : 0);
+            }
+            if (fs <= 0) {
+                fs = para.getDefaultFontSize();
+            }
+            if (fs <= 0) {
+                return -1;
+            }
+            double lh = fs * 1.2;
+            int lines = estimateLineCount(ts, para, fs);
+            Double ls = para.getLineSpacing();
+            if (ls != null && ls < 0) {
+                lh = -ls;
+            } else if (ls != null && ls > 100) {
+                lh = lh * ls / 100.0;
+            }
+            total += lh * lines;
+            Double before = para.getSpaceBefore();
+            if (before != null) {
+                total += before < 0 ? -before : lh * before / 100.0;
+            }
+            Double after = para.getSpaceAfter();
+            if (after != null && i < paragraphs.size() - 1) {
+                total += after < 0 ? -after : lh * after / 100.0;
+            }
+        }
+        return total;
+    }
+
+    /**
+     * Recale l'interligne en pourcentage de TOUS les paragraphes, d'un meme facteur, jusqu'a ce
+     * que la hauteur mesuree rejoigne {@code target} (recherche par dichotomie, a 0,5 pt pres).
+     * Le facteur est UNIFORME : dans PowerPoint, toutes les lignes ont la meme proportion de leur
+     * police (1,2 x), l'ecart de Java2D est lui aussi proportionnel a la police - un facteur
+     * different selon les paragraphes (par exemple : seuls les paragraphes d'une ligne
+     * resserres) decalerait les lignes les unes par rapport aux autres et donc par rapport aux
+     * elements poses a la main a cote du texte. La police n'est jamais touchee. L'interligne
+     * absolu ne descend jamais sous {@code minAbsolutePercent} (au-dela, les lignes d'un
+     * paragraphe qui passe a la ligne se chevauchent).
+     *
+     * @return la hauteur mesuree finale ({@code NaN} si la mesure est impossible)
+     */
+    private static double calibrateToDeclaredHeight(XSLFTextShape ts, Graphics2D graphics, double target,
+            double minAbsolutePercent) {
+        // target = hauteur de la boite, marges haut/bas COMPRISES ; la mesure des lignes
+        // (getTextHeight) les exclut : on vise donc la hauteur disponible pour les seules lignes.
+        double insets = Math.max(0, ts.getTopInset()) + Math.max(0, ts.getBottomInset());
+        target = Math.max(target * 0.5, target - insets);
+        Map<XSLFTextParagraph, Double> base = new HashMap<>();
+        for (XSLFTextParagraph para : ts.getTextParagraphs()) {
+            Double ls = para.getLineSpacing();
+            if (ls == null || ls > 0) {
+                base.put(para, (ls == null || ls <= 0) ? 100.0 : ls);
+            }
+        }
+        double h = measureTextHeightSafely(ts, graphics);
+        double lo = 0.40;
+        double hi = 1.0;
+        double best = 1.0;
+        if (!Double.isNaN(h) && h > target && !base.isEmpty()) {
+            for (int i = 0; i < 12; i++) {
+                double mid = (lo + hi) / 2.0;
+                applyUniformLineSpacing(base, mid, minAbsolutePercent);
+                double hm = measureTextHeightSafely(ts, graphics);
+                if (Double.isNaN(hm)) {
+                    break;
+                }
+                if (hm > target) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                    best = mid;
+                }
+                if (Math.abs(hm - target) < 0.5) {
+                    best = mid;
+                    break;
+                }
+            }
+            // si la cible n'est jamais atteinte (plancher), on garde le facteur le plus bas autorise
+            if (best == 1.0 && hi < 1.0) {
+                best = lo;
+            }
+            applyUniformLineSpacing(base, best, minAbsolutePercent);
+            h = measureTextHeightSafely(ts, graphics);
+        }
+        if (LOG.isDebugEnabled()) {
+            Double first = base.isEmpty() ? null : base.values().iterator().next();
+            LOG.debug("{} : interligne recale (facteur uniforme {}%, soit ~{}% absolu pour le 1er paragraphe) pour rejoindre la hauteur cible ({}pt) - hauteur mesuree finale {}pt",
+                    ts.getShapeName(), Math.round(best * 100),
+                    first == null ? "-" : Math.round(Math.max(first * best, Math.min(minAbsolutePercent, first))),
+                    Math.round(target), Math.round(h));
+        }
+        return h;
+    }
+
+    private static void applyUniformLineSpacing(Map<XSLFTextParagraph, Double> base, double factor,
+            double minAbsolutePercent) {
+        for (Map.Entry<XSLFTextParagraph, Double> e : base.entrySet()) {
+            double v = e.getValue() * factor;
+            if (v < minAbsolutePercent) {
+                v = Math.min(minAbsolutePercent, e.getValue());
+            }
+            e.getKey().setLineSpacing(v);
+        }
+    }
+
+/**
+     * Mesure {@link XSLFTextShape#getTextHeight(Graphics2D)} en contournant un bug du JDK :
+     * pour un paragraphe JUSTIFIE, POI appelle {@code TextLayout.getJustifiedLayout}, qui peut
+     * lever {@link ArrayIndexOutOfBoundsException} dans {@code
+     * sun.font.ExtendedTextSourceLabel.getJustificationInfos} (texte multi-runs gras/normal,
+     * ex. "Index 274 out of bounds for length 272").
+     * <p>
+     * Correctif principal : pendant la mesure, les paragraphes justifies passent
+     * temporairement en alignement GAUCHE (le nombre de lignes, donc la hauteur, est le meme :
+     * la justification n'etire que les espaces), puis l'alignement d'origine est restaure dans
+     * un {@code finally}.
+     * <p>
+     * Filet de securite : si une {@link ArrayIndexOutOfBoundsException} survient malgre tout,
+     * retourne {@link Double#NaN} au lieu de faire echouer le rendu de la slide.
+     */
+    static double measureTextHeightSafely(XSLFTextShape ts, Graphics2D graphics) {
+        List<XSLFTextParagraph> justified = new ArrayList<>();
+        for (XSLFTextParagraph p : ts.getTextParagraphs()) {
+            if (p.getTextAlign() == TextParagraph.TextAlign.JUSTIFY) {
+                justified.add(p);
+            }
+        }
+        try {
+            for (XSLFTextParagraph p : justified) {
+                p.setTextAlign(TextParagraph.TextAlign.LEFT);
+            }
+            return ts.getTextHeight(graphics);
+        } catch (ArrayIndexOutOfBoundsException e) {
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("{} : mesure de hauteur impossible (bug JDK de justification : {}) - mesure ignoree",
+                        ts.getShapeName(), e.getMessage());
+            }
+            return Double.NaN;
+        } finally {
+            for (XSLFTextParagraph p : justified) {
+                p.setTextAlign(TextParagraph.TextAlign.JUSTIFY);
+            }
+        }
     }
 
     /**
@@ -1488,6 +1741,54 @@ public final class OverflowAwareTextFitter {
     }
 
     /**
+     * Mode d'autofit REELLEMENT applicable : {@code ts.getTextAutofit()} ne lit que le {@code bodyPr}
+     * de la SLIDE et renvoie NORMAL quand rien n'y est declare, meme si la mise en page (ou le masque)
+     * du placeholder impose {@code noAutofit} - le texte etait alors retreci a tort (jusqu'a ~40 %)
+     * alors que PowerPoint le laisse a sa taille. Si la forme ne declare rien localement et que le
+     * premier maillon de l'heritage qui declare un mode declare {@code noAutofit}, la forme est traitee
+     * comme {@link TextShape.TextAutofit#NONE} (retrecissement seulement en cas de collision reelle).
+     * Dans tous les autres cas : comportement inchange.
+     */
+    static TextShape.TextAutofit effectiveAutofit(XSLFTextShape ts) {
+        TextShape.TextAutofit declared = ts.getTextAutofit();
+        if (declared == TextShape.TextAutofit.NONE || isAutofitExplicitlyDeclaredLocally(ts)) {
+            return declared;
+        }
+        return inheritedNoAutofit(ts) ? TextShape.TextAutofit.NONE : declared;
+    }
+
+    private static boolean inheritedNoAutofit(XSLFTextShape ts) {
+        PropertyFetcher<Boolean> fetcher = new PropertyFetcher<Boolean>() {
+            @Override
+            public boolean fetch(XSLFShape candidate) {
+                if (!(candidate instanceof XSLFTextShape) || !(candidate.getXmlObject() instanceof CTShape)) {
+                    return false;
+                }
+                CTTextBody txBody = ((CTShape) candidate.getXmlObject()).getTxBody();
+                CTTextBodyProperties bodyPr = txBody == null ? null : txBody.getBodyPr();
+                if (bodyPr == null) {
+                    return false;
+                }
+                if (bodyPr.isSetNoAutofit()) {
+                    setValue(Boolean.TRUE);
+                    return true;
+                }
+                if (bodyPr.isSetNormAutofit() || bodyPr.isSetSpAutoFit()) {
+                    setValue(Boolean.FALSE);
+                    return true;
+                }
+                return false;
+            }
+        };
+        try {
+            ts.fetchShapeProperty(fetcher);
+        } catch (RuntimeException e) {
+            return false;
+        }
+        return Boolean.TRUE.equals(fetcher.getValue());
+    }
+
+    /**
      * {@code true} si AUCUN maillon de la chaine d'heritage complete de {@code
      * ts} - la forme sur la slide, PUIS son placeholder correspondant sur la
      * mise en page, PUIS sur le masque (voir {@code XSLFShape#fetchShapeProperty},
@@ -1702,7 +2003,7 @@ public final class OverflowAwareTextFitter {
                     scratchRuns.get(i).setFontSize(size);
                 }
             }
-            return scratch.getTextHeight(graphics);
+            return measureTextHeightSafely(scratch, graphics);
         }
 
         @Override

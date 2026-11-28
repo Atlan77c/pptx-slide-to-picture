@@ -174,17 +174,18 @@ class OverflowAwareTextFitterTest {
     }
 
     @Test
-    void fitOverflowingText_shapeAutofit_shrinksFontInsteadOfGrowingAnchor() throws IOException {
+    void fitOverflowingText_shapeAutofit_keepsFontSizeAndTightensLineSpacing() throws IOException {
         // Anchor volontairement minuscule (5pt) et police large (60pt) : garantit un
         // debordement massif quelle que soit la police reellement resolue sur la
         // machine d'execution (le point teste ici est la strategie de correction,
         // pas la precision des metriques - voir le commentaire de classe).
         //
-        // autofit=SHAPE est traite comme NORMAL (retrecissement systematique) plutot
-        // que par agrandissement de la boite : une premiere version agrandissait
-        // l'anchor, plus fidele au sens strict de cet autofit, mais observee en
-        // pratique sur un fichier reel a provoquer de nouveaux chevauchements avec les
-        // formes voisines situees en dessous de la boite agrandie.
+        // autofit=SHAPE (spAutoFit) : PowerPoint redimensionne la BOITE, jamais la police, et la
+        // hauteur enregistree dans le fichier est la hauteur reelle du texte - un debordement
+        // mesure est donc une surestimation Java2D. La police n'est pas retrecie (les elements
+        // poses a la main a cote du texte resteraient desalignes) : seul l'interligne en
+        // pourcentage est resserre ; l'anchor n'est pas agrandie non plus (risque de nouveaux
+        // chevauchements avec les formes voisines).
         XSLFTextBox box = textBox(10, 20, 300, 5, "Texte qui necessite bien plus de place que 5pt de haut");
         box.setTextAutofit(TextShape.TextAutofit.SHAPE);
         box.getTextParagraphs().get(0).getTextRuns().get(0).setFontSize(60.0);
@@ -207,7 +208,43 @@ class OverflowAwareTextFitterTest {
                     "la hauteur de l'anchor ne doit pas changer non plus - seule la police est retrecie");
 
             Double fontSizeAfter = box.getTextParagraphs().get(0).getTextRuns().get(0).getFontSize();
-            assertTrue(fontSizeAfter < 60.0, "la police doit avoir ete retrecie sous sa taille d'origine (60pt)");
+            assertEquals(60.0, fontSizeAfter, 0.001, "la police ne doit PAS etre retrecie pour un autofit=SHAPE");
+            Double lineSpacingAfter = box.getTextParagraphs().get(0).getLineSpacing();
+            assertTrue(lineSpacingAfter != null && lineSpacingAfter > 0 && lineSpacingAfter < 100.0,
+                    "l'interligne en pourcentage doit avoir ete resserre sous 100 %");
+        } finally {
+            graphics.dispose();
+        }
+    }
+
+    @Test
+    void fitOverflowingText_shapeAutofit_calibratesLinesToBoxHeightMinusInsets() throws IOException {
+        // La mesure des lignes (getTextHeight) EXCLUT les marges haut/bas, alors que la hauteur
+        // de la boite les inclut : le calage d'interligne doit viser (hauteur - marges), sinon
+        // le dernier paragraphe depasse du cadre d'environ top+bottom inset.
+        XSLFTextBox box = textBox(10, 20, 300, 100,
+                "Ligne 1\nLigne 2\nLigne 3\nLigne 4\nLigne 5\nLigne 6\nLigne 7\nLigne 8");
+        box.setTextAutofit(TextShape.TextAutofit.SHAPE);
+        for (org.apache.poi.xslf.usermodel.XSLFTextParagraph p : box.getTextParagraphs()) {
+            for (org.apache.poi.xslf.usermodel.XSLFTextRun r : p.getTextRuns()) {
+                r.setFontSize(10.0);
+            }
+        }
+
+        BufferedImage img = new BufferedImage(10, 10, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D graphics = img.createGraphics();
+        try {
+            double boxHeight = box.getAnchor().getHeight();
+            double insets = box.getTopInset() + box.getBottomInset();
+            double before = box.getTextHeight(graphics);
+            org.junit.jupiter.api.Assumptions.assumeTrue(before + insets > boxHeight * 0.97,
+                    "precondition : le texte mesure doit deborder de la boite sur cette machine");
+
+            OverflowAwareTextFitter.fitOverflowingText(slide, graphics);
+
+            double after = box.getTextHeight(graphics);
+            assertTrue(after + insets <= boxHeight + 0.5,
+                    "lignes + marges (" + (after + insets) + ") doivent tenir dans la boite (" + boxHeight + ")");
         } finally {
             graphics.dispose();
         }
@@ -255,15 +292,16 @@ class OverflowAwareTextFitterTest {
 
     @Test
     void fitOverflowingText_appliesSafetyMarginBelowAnchorHeight_notJustStrictlyUnder() throws IOException {
-        // Reproduit un cas reel diagnostique : une forme spAutoFit calibree tres
-        // exactement par PowerPoint (aucune marge native) pour laquelle un
+        // Reproduit un cas reel diagnostique : une forme calibree tres
+        // exactement par PowerPoint (aucune marge native, ici autofit=NORMAL : seul mode ou la
+        // police est reellement retrecie, voir le test shapeAutofit_keepsFontSize...) pour laquelle un
         // retrecissement qui viserait anchor.getHeight() au plus juste laisse une
         // marge residuelle de moins d'1pt - insuffisante face a l'epaisseur du
         // trait de bordure de la forme. Le correctif retenu vise desormais une
         // hauteur legerement inferieure a l'anchor (marge de securite), verifiee
         // ici geometriquement plutot que visuellement.
         XSLFTextBox box = textBox(10, 20, 300, 50, "Texte assez long pour deborder legerement de sa boite d'origine et necessiter un retrecissement mesurable");
-        box.setTextAutofit(TextShape.TextAutofit.SHAPE);
+        box.setTextAutofit(TextShape.TextAutofit.NORMAL);
         box.getTextParagraphs().get(0).getTextRuns().get(0).setFontSize(30.0);
 
         BufferedImage img = new BufferedImage(10, 10, BufferedImage.TYPE_INT_ARGB);

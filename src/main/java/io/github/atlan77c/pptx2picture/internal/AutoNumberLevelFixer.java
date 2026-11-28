@@ -300,7 +300,24 @@ public final class AutoNumberLevelFixer {
                             bs.getAutoNumberingScheme());
                 }
                 dp.setAutoNumberingIdx(autoNbrIdx);
-                invokeBreakText(dp, graphics);
+                // Contournement du bug JDK de justification (ArrayIndexOutOfBoundsException dans
+                // sun.font.ExtendedTextSourceLabel#getJustificationInfos, texte multi-runs
+                // gras/normal) : si breakText echoue sur un paragraphe JUSTIFIE, il est rendu
+                // en alignement GAUCHE (degradation douce) plutot que de faire echouer la slide.
+                boolean justifyFallback = false;
+                if (!invokeBreakTextTolerant(dp, graphics)) {
+                    if (p.getTextAlign() != TextParagraph.TextAlign.JUSTIFY) {
+                        invokeBreakText(dp, graphics); // meme echec hors justification : on laisse remonter
+                    } else {
+                        p.setTextAlign(TextParagraph.TextAlign.LEFT);
+                        justifyFallback = true;
+                        invokeBreakText(dp, graphics);
+                        if (LOG.isDebugEnabled()) {
+                            LOG.debug("{} : paragraphe justifie rendu en alignement gauche (bug JDK de justification)",
+                                    getShape().getShapeName());
+                        }
+                    }
+                }
 
                 if (isFirstLine) {
                     y += dp.getFirstLineLeading();
@@ -326,6 +343,9 @@ public final class AutoNumberLevelFixer {
                 isFirstLine = false;
 
                 dp.draw(graphics);
+                if (justifyFallback) {
+                    p.setTextAlign(TextParagraph.TextAlign.JUSTIFY);
+                }
                 y += dp.getY();
 
                 if (paragraphs.hasNext()) {
@@ -455,6 +475,26 @@ public final class AutoNumberLevelFixer {
             types.keySet().removeIf(l -> l > level);
             previousLevel = level;
             return value;
+        }
+    }
+
+    /**
+     * Comme {@link #invokeBreakText}, mais retourne {@code false} (au lieu de lever une exception)
+     * quand l'echec est l'{@link ArrayIndexOutOfBoundsException} du bug JDK de justification.
+     */
+    private static boolean invokeBreakTextTolerant(DrawTextParagraph dp, Graphics2D graphics) {
+        try {
+            BREAK_TEXT_METHOD.invoke(dp, graphics);
+            return true;
+        } catch (InvocationTargetException e) {
+            if (e.getCause() instanceof ArrayIndexOutOfBoundsException) {
+                return false;
+            }
+            throw new IllegalStateException("Echec de l'appel reflexif a DrawTextParagraph#breakText(Graphics2D) "
+                    + "- voir Javadoc de AutoNumberLevelFixer, section \"Pourquoi de la reflexion\"", e);
+        } catch (IllegalAccessException e) {
+            throw new IllegalStateException("Echec de l'appel reflexif a DrawTextParagraph#breakText(Graphics2D) "
+                    + "- voir Javadoc de AutoNumberLevelFixer, section \"Pourquoi de la reflexion\"", e);
         }
     }
 

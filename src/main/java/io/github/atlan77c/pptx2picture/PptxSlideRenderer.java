@@ -1,9 +1,13 @@
 package io.github.atlan77c.pptx2picture;
 
 import io.github.atlan77c.pptx2picture.internal.AutoNumberBulletFontFixer;
+import io.github.atlan77c.pptx2picture.internal.BrokenCustomGeometryFixer;
 import io.github.atlan77c.pptx2picture.internal.BulletSymbolFontFixer;
 import io.github.atlan77c.pptx2picture.internal.DrawFactoryComposer;
 import io.github.atlan77c.pptx2picture.internal.FontSubstitutionFixer;
+import io.github.atlan77c.pptx2picture.internal.GroupGeometryNormalizer;
+import io.github.atlan77c.pptx2picture.internal.NoFillShapeShadowFixer;
+import io.github.atlan77c.pptx2picture.internal.SmartArtDrawingExpander;
 import io.github.atlan77c.pptx2picture.internal.NeighborShapeOverlapFixer;
 import io.github.atlan77c.pptx2picture.internal.OverflowAwareTextFitter;
 import io.github.atlan77c.pptx2picture.internal.OversizedWhitespaceRunFixer;
@@ -11,10 +15,12 @@ import io.github.atlan77c.pptx2picture.internal.RightAlignedIndentFixer;
 import io.github.atlan77c.pptx2picture.internal.RoundedShapeAnchorFixer;
 import io.github.atlan77c.pptx2picture.internal.SymbolFontRunFixer;
 import io.github.atlan77c.pptx2picture.internal.TableCellLineSpacingFixer;
+import io.github.atlan77c.pptx2picture.internal.TableStyleBorderFixer;
 import io.github.atlan77c.pptx2picture.internal.TitleRepainter;
 import org.apache.batik.dom.GenericDOMImplementation;
 import org.apache.batik.svggen.SVGGraphics2D;
 import org.apache.poi.sl.draw.HorizontalOverflowLineBreakFixer;
+import org.apache.poi.openxml4j.util.ZipSecureFile;
 import org.apache.poi.xslf.usermodel.XMLSlideShow;
 import org.apache.poi.xslf.usermodel.XSLFShape;
 import org.apache.poi.xslf.usermodel.XSLFSlide;
@@ -36,6 +42,7 @@ import java.awt.Graphics2D;
 import java.awt.RenderingHints;
 import java.awt.geom.Rectangle2D;
 import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -99,6 +106,21 @@ public final class PptxSlideRenderer {
 
     /** Espace de noms XML du format SVG, requis pour creer le document DOM cible de Batik. */
     private static final String SVG_NAMESPACE_URI = "http://www.w3.org/2000/svg";
+
+    /**
+     * Seuil du garde-fou « zip bomb » de POI (rapport minimal taille compressee / taille decompressee
+     * d'une entree). Le defaut de POI (0,01, soit 100:1) refuse a tort des fichiers PowerPoint
+     * legitimes qui embarquent une image vectorielle tres compressible (ex. un .emf de 100 Ko
+     * compresse a 900 octets, ratio 0,0086 : fichier « Packs Deploiement v0.15 »). 0,001 (1000:1)
+     * reste un vrai garde-fou contre les archives piegees, sans refuser ces cas.
+     */
+    private static final double MIN_INFLATE_RATIO = 0.001;
+
+    static {
+        if (ZipSecureFile.getMinInflateRatio() > MIN_INFLATE_RATIO) {
+            ZipSecureFile.setMinInflateRatio(MIN_INFLATE_RATIO);
+        }
+    }
 
     private PptxSlideRenderer() {
     }
@@ -253,6 +275,28 @@ public final class PptxSlideRenderer {
         // FontSubstitutionFixer. Sur un poste ou les polices declarees (Arial, Calibri...) sont
         // installees (ex. Windows), ce correctif est un no-op garanti (verifie explicitement
         // via GraphicsEnvironment avant toute substitution).
+        // Groupes PowerPoint : enfants ramenes en coordonnees slide avant toute mesure (voir
+        // Javadoc de GroupGeometryNormalizer) - sinon les correctifs lisent des ancres de
+        // l'espace interne du groupe et reduisent le texte a tort.
+        int groupsNormalized = GroupGeometryNormalizer.normalize(slide);
+        if (groupsNormalized > 0 && LOG.isDebugEnabled()) {
+            LOG.debug("{} groupe(s) dont les enfants ont ete ramenes en coordonnees slide (slide {})",
+                    groupsNormalized, slideIndex);
+        }
+        // Ombre portee d'une forme de texte sans remplissage ni contour : POI la peint comme un bloc
+        // plein (voir Javadoc de NoFillShapeShadowFixer).
+        int shadowsRemoved = NoFillShapeShadowFixer.fixShadows(slide);
+        if (shadowsRemoved > 0 && LOG.isDebugEnabled()) {
+            LOG.debug("{} ombre(s) portee(s) de forme de texte sans remplissage ni contour ignoree(s) (slide {})",
+                    shadowsRemoved, slideIndex);
+        }
+        // Geometrie personnalisee que POI ne sait pas lire (forme alors invisible) : remplacee par un
+        // rectangle arrondi standard quand c'en est un (voir Javadoc de BrokenCustomGeometryFixer).
+        int geometriesFixed = BrokenCustomGeometryFixer.fixGeometries(slide);
+        if (geometriesFixed > 0 && LOG.isDebugEnabled()) {
+            LOG.debug("{} geometrie(s) personnalisee(s) illisible(s) par POI remplacee(s) par un rectangle arrondi (slide {})",
+                    geometriesFixed, slideIndex);
+        }
         int fontsSubstituted = FontSubstitutionFixer.fixMissingFonts(slide);
         if (fontsSubstituted > 0 && LOG.isDebugEnabled()) {
             LOG.debug("{} run(s) avec une police declaree absente de l'environnement de rendu substitue(s) "
@@ -364,6 +408,12 @@ public final class PptxSlideRenderer {
             // Javadoc de OverflowAwareTextFitter, section "Hors de portee : les cellules
             // de tableau natif"). Meme famille de correction (surestimation Java2D/AWT de
             // l'interligne), gouvernee par le meme indicateur RenderOptions.fixTextOverflow.
+            // POI ignore les bordures du style de tableau (tableStyles.xml) : on les recopie dans
+            // les cellules avant le calcul des ancrages (bordures blanches des "Style moyen").
+            int styleBorders = TableStyleBorderFixer.applyStyleBorders(slide);
+            if (styleBorders > 0 && LOG.isDebugEnabled()) {
+                LOG.debug("{} bordure(s) de style de tableau appliquee(s) (slide {})", styleBorders, slideIndex);
+            }
             int tableCellsFixed = TableCellLineSpacingFixer.fixTableCellLineSpacing(slide, graphics);
             if (tableCellsFixed > 0 && LOG.isDebugEnabled()) {
                 LOG.debug("{} cellule(s) de tableau corrigee(s) (interligne et/ou police) pour un debordement "
@@ -555,6 +605,16 @@ public final class PptxSlideRenderer {
     }
 
     /**
+     * Ouvre le flux du fichier PPTX. Si celui-ci contient des SmartArt avec rendu en cache, le flux
+     * fourni est une copie en memoire ou ces SmartArt ont ete remplaces par leurs formes (POI les
+     * ignore sinon) ; dans tous les autres cas, c'est le fichier d'origine, strictement inchange.
+     */
+    private static InputStream openPresentation(File pptxFile) throws IOException {
+        byte[] expanded = SmartArtDrawingExpander.expandIfNeeded(pptxFile);
+        return expanded != null ? new ByteArrayInputStream(expanded) : new FileInputStream(pptxFile);
+    }
+
+    /**
      * Ouvre le fichier pptx, valide {@code slideIndex}, calcule la geometrie de
      * rendu (taille de page, dimensions physiques mises a l'echelle) puis
      * delegue le rendu proprement dit a {@code task} - factorise le
@@ -566,7 +626,7 @@ public final class PptxSlideRenderer {
         Objects.requireNonNull(pptxFile, "pptxFile");
         Objects.requireNonNull(options, "options");
 
-        try (InputStream fis = new FileInputStream(pptxFile);
+        try (InputStream fis = openPresentation(pptxFile);
              XMLSlideShow ppt = new XMLSlideShow(fis)) {
 
             List<XSLFSlide> slides = ppt.getSlides();

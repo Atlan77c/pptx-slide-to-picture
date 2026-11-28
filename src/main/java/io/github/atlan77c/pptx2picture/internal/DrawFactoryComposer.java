@@ -2,11 +2,13 @@ package io.github.atlan77c.pptx2picture.internal;
 
 import org.apache.poi.sl.draw.DrawConnectorShape;
 import org.apache.poi.sl.draw.DrawFactory;
+import org.apache.poi.sl.draw.DrawFreeformShape;
 import org.apache.poi.sl.draw.DrawPictureShape;
 import org.apache.poi.sl.draw.DrawTextShape;
 import org.apache.poi.sl.draw.Drawable;
 import org.apache.poi.sl.draw.geom.CustomGeometry;
 import org.apache.poi.sl.usermodel.ConnectorShape;
+import org.apache.poi.sl.usermodel.FreeformShape;
 import org.apache.poi.sl.usermodel.PictureShape;
 import org.apache.poi.sl.usermodel.TextShape;
 import org.slf4j.Logger;
@@ -105,6 +107,14 @@ public final class DrawFactoryComposer {
             }
 
             @Override
+            public DrawFreeformShape getDrawable(FreeformShape<?, ?> shape) {
+                // Pointes de fleche des formes libres (courbes) : orientees sur la tangente
+                // reelle - voir FreeformArrowFixer.
+                DrawFreeformShape fixed = FreeformArrowFixer.wrapIfQualifies(shape);
+                return fixed != null ? fixed : super.getDrawable(shape);
+            }
+
+            @Override
             public DrawPictureShape getDrawable(PictureShape<?, ?> shape) {
                 // PictureGeometryClipFixer decide d'abord de la decoupe (ou renvoie le
                 // DrawPictureShape standard de POI si l'image est rectangulaire) ;
@@ -112,7 +122,10 @@ public final class DrawFactoryComposer {
                 // plus et independamment, la transparence alphaModFix du blip - voir
                 // Javadoc de la classe, section "Cas particulier des images".
                 DrawPictureShape geometryAware = pictureFactory.getDrawable(shape);
-                return PictureAlphaModFixer.wrap(shape, geometryAware);
+                DrawPictureShape alphaAware = PictureAlphaModFixer.wrap(shape, geometryAware);
+                // PictureEffectsFixer enveloppe ENFIN le tout : rotation 3D, ombres, bords adoucis
+                // et effets de couleur du blip (sans effet declare, alphaAware est renvoye tel quel).
+                return PictureEffectsFixer.wrap(shape, alphaAware);
             }
 
             @Override
@@ -122,6 +135,7 @@ public final class DrawFactoryComposer {
                 // concret retourne, qui applique a la fois cette geometrie (le cas echeant) et
                 // la correction de numerotation par niveau - voir Javadoc de la classe, section
                 // "Ajout du 2026-09-04", et Javadoc de AutoNumberLevelFixer.
+                GroupFillFixer.applyIfNeeded(shape); // a:grpFill -> remplissage du groupe parent
                 CustomGeometry resolvedGeometry = AutoShapeGeometryFixer.resolveIfQualifies(shape);
                 return AutoNumberLevelFixer.wrap(shape, resolvedGeometry);
             }

@@ -17,3 +17,6 @@ target/
 .DS_Store
 Thumbs.db
 cp.txt
+
+# Package livrable genere par build-dist.ps1
+dist/

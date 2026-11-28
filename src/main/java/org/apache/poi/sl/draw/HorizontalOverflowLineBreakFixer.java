@@ -1,6 +1,7 @@
 package org.apache.poi.sl.draw;
 
 import io.github.atlan77c.pptx2picture.internal.ForcedLineBreakFixer;
+import org.apache.poi.sl.usermodel.TextParagraph;
 import org.apache.poi.xslf.usermodel.XSLFGroupShape;
 import org.apache.poi.xslf.usermodel.XSLFShape;
 import org.apache.poi.xslf.usermodel.XSLFSlide;
@@ -195,7 +196,9 @@ public final class HorizontalOverflowLineBreakFixer {
         DrawFactory fact = DrawFactory.getInstance(graphics);
         DrawTextParagraph dp = fact.getDrawable(para);
         dp.setFirstParagraph(isFirstParagraphOfShape);
-        dp.breakText(graphics);
+        if (!breakTextSafely(dp, para, graphics)) {
+            return Double.POSITIVE_INFINITY; // mesure impossible (bug JDK) : cet essai ne convient pas
+        }
         for (int i = dp.lines.size() - 1; i >= 0; i--) {
             String s = dp.lines.get(i).getString();
             if (s != null && !s.trim().isEmpty()) {
@@ -216,7 +219,9 @@ public final class HorizontalOverflowLineBreakFixer {
             DrawTextParagraph dp = fact.getDrawable(p);
             dp.setFirstParagraph(isFirst);
             firstParagraphOfShape = false;
-            dp.breakText(graphics);
+            if (!breakTextSafely(dp, p, graphics)) {
+                continue; // mesure impossible (bug JDK de justification) : paragraphe ignore
+            }
             for (int i = 0; i < dp.lines.size(); i++) {
                 DrawTextFragment line = dp.lines.get(i);
                 if (line.getString() == null || line.getString().trim().isEmpty()) {
@@ -240,6 +245,34 @@ public final class HorizontalOverflowLineBreakFixer {
             }
         }
         return null;
+    }
+
+    /**
+     * Appelle {@code dp.breakText(graphics)} en contournant un bug du JDK : pour un paragraphe
+     * JUSTIFIE, {@code TextLayout.getJustifiedLayout} peut lever une {@link
+     * ArrayIndexOutOfBoundsException} (sun.font.ExtendedTextSourceLabel#getJustificationInfos,
+     * texte multi-runs gras/normal). Pendant la mesure, un paragraphe justifie passe
+     * temporairement en alignement GAUCHE (alignement d'origine restaure dans un {@code
+     * finally}) - ce qui mesure aussi la largeur NATURELLE des lignes, et non la largeur
+     * etiree par la justification.
+     *
+     * @return {@code false} si la mesure reste impossible (exception rattrapee).
+     */
+    private static boolean breakTextSafely(DrawTextParagraph dp, XSLFTextParagraph para, Graphics2D graphics) {
+        boolean justified = para.getTextAlign() == TextParagraph.TextAlign.JUSTIFY;
+        try {
+            if (justified) {
+                para.setTextAlign(TextParagraph.TextAlign.LEFT);
+            }
+            dp.breakText(graphics);
+            return true;
+        } catch (ArrayIndexOutOfBoundsException e) {
+            return false;
+        } finally {
+            if (justified) {
+                para.setTextAlign(TextParagraph.TextAlign.JUSTIFY);
+            }
+        }
     }
 
     private static String rawText(XSLFTextParagraph p) {

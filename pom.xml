@@ -195,4 +195,77 @@
       </plugin>
     </plugins>
   </build>
+  <!--
+    Profil "dist" : produit, en plus du jar de la librairie (inchange), un
+    « fat jar » autonome (classifier "cli") contenant le code, Apache POI,
+    Batik et toutes leurs dependances, avec comme point d'entree
+    io.github.atlan77c.pptx2picture.tools.PptxToImageCli. Utilise par
+    build-dist.ps1 pour fabriquer le package Windows livrable (runtime Java
+    embarque via jlink + ce jar + lanceur).
+
+    N'est actif que sur demande (mvn -Pdist package) : le build normal et le
+    jar publie de la librairie ne changent pas.
+
+    slf4j-simple est redeclare ici avec le scope "runtime" (il est "test" dans
+    le build normal) pour que le fat jar contienne une implementation SLF4J ;
+    sans cela les messages des correctifs sont perdus. Cette redeclaration ne
+    vit que dans ce profil, donc n'affecte pas les consommateurs de la librairie.
+  -->
+  <profiles>
+    <profile>
+      <id>dist</id>
+      <dependencies>
+        <dependency>
+          <groupId>org.slf4j</groupId>
+          <artifactId>slf4j-simple</artifactId>
+          <version>${slf4j.version}</version>
+          <scope>runtime</scope>
+        </dependency>
+      </dependencies>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-shade-plugin</artifactId>
+            <version>3.5.3</version>
+            <executions>
+              <execution>
+                <phase>package</phase>
+                <goals>
+                  <goal>shade</goal>
+                </goals>
+                <configuration>
+                  <shadedArtifactAttached>true</shadedArtifactAttached>
+                  <shadedClassifierName>cli</shadedClassifierName>
+                  <createDependencyReducedPom>false</createDependencyReducedPom>
+                  <filters>
+                    <filter>
+                      <artifact>*:*</artifact>
+                      <excludes>
+                        <exclude>META-INF/*.SF</exclude>
+                        <exclude>META-INF/*.DSA</exclude>
+                        <exclude>META-INF/*.RSA</exclude>
+                        <exclude>module-info.class</exclude>
+                        <exclude>META-INF/versions/*/module-info.class</exclude>
+                      </excludes>
+                    </filter>
+                  </filters>
+                  <transformers>
+                    <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                      <manifestEntries>
+                        <Main-Class>io.github.atlan77c.pptx2picture.tools.PptxToImageCli</Main-Class>
+                        <Multi-Release>true</Multi-Release>
+                      </manifestEntries>
+                    </transformer>
+                    <!-- Fusionne META-INF/services/* (ImageIO, Batik, XML parsers...) au lieu de n'en garder qu'un -->
+                    <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                  </transformers>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>

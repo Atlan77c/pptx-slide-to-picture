@@ -6,6 +6,7 @@ import org.apache.poi.xslf.usermodel.XSLFSlide;
 import org.apache.poi.xslf.usermodel.XSLFTable;
 import org.apache.poi.xslf.usermodel.XSLFTableCell;
 import org.apache.poi.xslf.usermodel.XSLFTableRow;
+import org.apache.poi.xslf.usermodel.XSLFTextParagraph;
 import org.apache.poi.xslf.usermodel.XSLFTextRun;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -129,8 +130,14 @@ public final class TableCellLineSpacingFixer {
     private static int fixTable(XSLFTable table, Graphics2D graphics) {
         List<XSLFTableCell> cells = collectCellsWithVisibleText(table);
         if (cells.isEmpty()) {
+            updateAnchors(table); // pas de texte a corriger, mais l'ecart de 2 pt de POI doit disparaitre
             return 0;
         }
+
+        // Hauteur DECLAREE du tableau (cadre graphicFrame) : dans PowerPoint, c'est la hauteur
+        // reelle (somme des lignes, grandies selon leur contenu). A lire avant tout recalcul.
+        Rectangle2D frame = table.getAnchor();
+        double declaredHeight = frame == null ? 0 : frame.getHeight();
 
         // Phase A : corrige l'interligne de TOUTES les cellules du tableau avant de lire
         // la moindre ancre - voir Javadoc de la classe pour la raison de cet ordre.
@@ -142,7 +149,7 @@ public final class TableCellLineSpacingFixer {
         // corriges (plutot que de compter sur le cache paresseux de getAnchor(), qui
         // pourrait avoir ete rempli plus tot par un autre correctif avec des valeurs
         // non corrigees) - voir Javadoc de la classe.
-        table.updateCellAnchor();
+        updateAnchors(table);
 
         // Phase B : retrecissement de secours, uniquement pour les cellules simples
         // (voir Javadoc de la classe) dont le texte deborde encore de sa propre ligne
@@ -156,7 +163,410 @@ public final class TableCellLineSpacingFixer {
                 count++;
             }
         }
+
+        // Phase C : calage sur la hauteur declaree du tableau.
+        calibrateTableToDeclaredHeight(table, cells, graphics, frame, declaredHeight);
+
+        // Phase D : si les hauteurs de ligne stockees sont fiables, on les impose.
+        boolean pinned = pinRowsToStoredHeights(table, frame, declaredHeight);
+
+        // Phase E : si les hauteurs enregistrees ne font pas foi, la compression d'interligne de la
+        // phase C ne garantit pas que chaque ligne contienne son texte REEL (mesure avec le vrai
+        // Graphics2D de dessin) : on redistribue les hauteurs de ligne.
+        if (!pinned) {
+            count += fitRowsToRealTextHeight(table, cells, graphics, frame, declaredHeight);
+        }
         return count;
+    }
+
+    /**
+     * Quand la somme des hauteurs de ligne enregistrees dans le fichier egale la hauteur du
+     * cadre du tableau (PowerPoint les enregistre alors a leur valeur reelle, grandies selon
+     * le contenu), ces hauteurs font foi : les formes posees a la main a cote de chaque ligne
+     * (icones, images) sont alignees dessus. La surestimation de Java2D ne doit donc jamais
+     * agrandir une ligne : les ancres des cellules sont fixees sur les hauteurs enregistrees.
+     * Si la somme est inferieure au cadre (hauteurs minimales seulement), rien n'est fait.
+     */
+    static boolean pinRowsToStoredHeights(XSLFTable table, Rectangle2D frame, double declaredHeight) {
+        if (frame == null || declaredHeight <= 0) {
+            return false;
+        }
+        List<XSLFTableRow> rows = table.getRows();
+        double sum = 0;
+        for (XSLFTableRow row : rows) {
+            sum += row.getHeight();
+        }
+        if (Math.abs(sum - declaredHeight) > declaredHeight * 0.015) {
+            return false;
+        }
+        double[] top = new double[rows.size() + 1];
+        top[0] = frame.getY();
+        for (int r = 0; r < rows.size(); r++) {
+            top[r + 1] = top[r] + rows.get(r).getHeight();
+        }
+        Set<XSLFTableCell> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        int pinned = 0;
+        for (int r = 0; r < rows.size(); r++) {
+            for (XSLFTableCell cell : rows.get(r).getCells()) {
+                if (cell == null || !seen.add(cell)) {
+                    continue;
+                }
+                Rectangle2D a = cell.getAnchor();
+                if (a == null) {
+                    continue;
+                }
+                int last = Math.min(rows.size(), r + Math.max(1, cell.getRowSpan()));
+                Rectangle2D pinnedAnchor = new Rectangle2D.Double(a.getX(), top[r], a.getWidth(), top[last] - top[r]);
+                if (Math.abs(pinnedAnchor.getHeight() - a.getHeight()) > 0.01
+                        || Math.abs(pinnedAnchor.getY() - a.getY()) > 0.01) {
+                    pinned++;
+                }
+                cell.setAnchor(pinnedAnchor);
+            }
+        }
+        if (pinned > 0 && LOG.isDebugEnabled()) {
+            LOG.debug("Tableau {} : {} cellule(s) recalee(s) sur les hauteurs de ligne enregistrees (somme {}pt)",
+                    table.getShapeName(), pinned, Math.round(sum));
+        }
+        return true;
+    }
+
+    /**
+     * {@code table.updateCellAnchor()} de POI 5.2.5 ajoute 2 pt apres CHAQUE colonne et apres CHAQUE
+     * ligne : la derniere colonne d'un tableau de 9 colonnes est decalee de 16 pt, les lignes
+     * s'ecartent (PowerPoint les colle). Cette methode relance le calcul de POI puis remet chaque
+     * cellule a sa position exacte (cumul des largeurs de colonnes / des hauteurs de lignes, ces
+     * dernieres telles que POI les a calculees, grandies selon le texte), cellules fusionnees
+     * comprises.
+     */
+    static void updateAnchors(XSLFTable table) {
+        table.updateCellAnchor();
+        removeCellSpacing(table);
+    }
+
+    static void removeCellSpacing(XSLFTable table) {
+        List<XSLFTableRow> rows = table.getRows();
+        int nRows = rows.size();
+        int nCols = table.getNumberOfColumns();
+        Rectangle2D frame = table.getAnchor();
+        if (nRows == 0 || nCols == 0 || frame == null) {
+            return;
+        }
+        double[] left = new double[nCols + 1];
+        left[0] = frame.getX();
+        for (int c = 0; c < nCols; c++) {
+            left[c + 1] = left[c] + table.getColumnWidth(c);
+        }
+        double[] top = new double[nRows + 1];
+        top[0] = frame.getY();
+        for (int r = 0; r < nRows; r++) {
+            double h = rows.get(r).getHeight();
+            double grown = 0;
+            for (int c = 0; c < nCols; c++) {
+                XSLFTableCell cell = table.getCell(r, c);
+                Rectangle2D a = cell == null ? null : cell.getAnchor();
+                if (a != null && cell.getRowSpan() == 1) {
+                    grown = Math.max(grown, a.getHeight());
+                }
+            }
+            top[r + 1] = top[r] + Math.max(h, grown);
+        }
+        for (int r = 0; r < nRows; r++) {
+            for (int c = 0; c < nCols; c++) {
+                XSLFTableCell cell = table.getCell(r, c);
+                if (cell == null) {
+                    continue;
+                }
+                int c2 = Math.min(nCols, c + Math.max(1, cell.getGridSpan()));
+                int r2 = Math.min(nRows, r + Math.max(1, cell.getRowSpan()));
+                cell.setAnchor(new Rectangle2D.Double(left[c], top[r], left[c2] - left[c], top[r2] - top[r]));
+            }
+        }
+    }
+
+    /**
+     * Phase E. Apres la phase C (compression uniforme de l'interligne jusqu'a 97 % du cadre), certaines
+     * lignes sont plus basses que leur texte reel (mesure avec le {@link Graphics2D} de dessin, plus
+     * fiable que le calcul sans contexte de POI) : le texte deborde alors sur la ligne suivante, alors
+     * que d'autres lignes ont du jeu et que le tableau entier tient souvent dans le cadre declare.
+     * Chaque ligne recoit la hauteur dont son texte a besoin ; l'excedent est pris d'abord sur la
+     * hauteur declaree encore disponible, puis sur le jeu des autres lignes (jamais sous leur propre
+     * besoin ni sous leur hauteur enregistree). Si cela ne suffit pas, la part manquante est repartie
+     * au prorata : la hauteur declaree du tableau prime (sinon son bas sortirait de la slide), et le
+     * texte residuel qui deborde encore de sa ligne est retreci par paliers comme en phase B.
+     *
+     * @return le nombre de cellules dont la police a ete retrecie.
+     */
+    static int fitRowsToRealTextHeight(XSLFTable table, List<XSLFTableCell> cells, Graphics2D graphics,
+            Rectangle2D frame, double declaredHeight) {
+        List<XSLFTableRow> rows = table.getRows();
+        int nRows = rows.size();
+        int nCols = table.getNumberOfColumns();
+        if (frame == null || declaredHeight <= 0 || nRows == 0 || nCols == 0) {
+            return 0;
+        }
+        Set<XSLFTableCell> withText = Collections.newSetFromMap(new IdentityHashMap<>());
+        withText.addAll(cells);
+        double[] current = new double[nRows];
+        double[] need = new double[nRows];
+        for (int r = 0; r < nRows; r++) {
+            for (int c = 0; c < nCols; c++) {
+                XSLFTableCell cell = table.getCell(r, c);
+                Rectangle2D a = cell == null ? null : cell.getAnchor();
+                if (a == null || cell.getRowSpan() != 1) {
+                    continue;
+                }
+                current[r] = Math.max(current[r], a.getHeight());
+                if (withText.contains(cell)) {
+                    double t = OverflowAwareTextFitter.measureTextHeightSafely(cell, graphics);
+                    if (!Double.isNaN(t)) {
+                        need[r] = Math.max(need[r], t);
+                    }
+                }
+            }
+        }
+        double[] deficit = new double[nRows];
+        double[] slack = new double[nRows];
+        double totalDeficit = 0;
+        double totalSlack = 0;
+        double currentTotal = 0;
+        for (int r = 0; r < nRows; r++) {
+            currentTotal += current[r];
+            deficit[r] = Math.max(0, need[r] - current[r]);
+            double floor = Math.max(need[r], rows.get(r).getHeight());
+            slack[r] = Math.max(0, current[r] - floor);
+            totalDeficit += deficit[r];
+            totalSlack += slack[r];
+        }
+        if (totalDeficit < 0.5) {
+            return 0;
+        }
+        double free = Math.max(0, declaredHeight - currentTotal);
+        double available = free + totalSlack;
+        double granted = Math.min(totalDeficit, available);
+        double ratio = granted / totalDeficit;
+        double fromSlack = Math.max(0, granted - free);
+        double[] heights = new double[nRows];
+        for (int r = 0; r < nRows; r++) {
+            heights[r] = current[r] + deficit[r] * ratio
+                    - (totalSlack > 0 ? slack[r] * (fromSlack / totalSlack) : 0);
+        }
+        applyRowHeights(table, heights);
+        int shrunk = 0;
+        if (ratio < 1.0) {
+            for (XSLFTableCell cell : cells) {
+                if (cell.getGridSpan() == 1 && cell.getRowSpan() == 1
+                        && (tightenSpacingToAnchor(cell, graphics) ? shrinkToAnchor(cell, graphics) : false)) {
+                    shrunk++;
+                }
+            }
+        }
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("Tableau {} : hauteurs de ligne redistribuees selon le texte reel (deficit {}pt, "
+                            + "accorde {}pt, declaree {}pt, {} cellule(s) retrecie(s))",
+                    table.getShapeName(), Math.round(totalDeficit), Math.round(granted),
+                    Math.round(declaredHeight), shrunk);
+        }
+        return shrunk;
+    }
+
+    /** Replace toutes les cellules selon des hauteurs de ligne explicites (largeurs de colonnes inchangees). */
+    static void applyRowHeights(XSLFTable table, double[] heights) {
+        List<XSLFTableRow> rows = table.getRows();
+        int nRows = rows.size();
+        int nCols = table.getNumberOfColumns();
+        Rectangle2D frame = table.getAnchor();
+        if (frame == null || heights.length != nRows) {
+            return;
+        }
+        double[] left = new double[nCols + 1];
+        left[0] = frame.getX();
+        for (int c = 0; c < nCols; c++) {
+            left[c + 1] = left[c] + table.getColumnWidth(c);
+        }
+        double[] top = new double[nRows + 1];
+        top[0] = frame.getY();
+        for (int r = 0; r < nRows; r++) {
+            top[r + 1] = top[r] + heights[r];
+        }
+        for (int r = 0; r < nRows; r++) {
+            for (int c = 0; c < nCols; c++) {
+                XSLFTableCell cell = table.getCell(r, c);
+                if (cell == null) {
+                    continue;
+                }
+                int c2 = Math.min(nCols, c + Math.max(1, cell.getGridSpan()));
+                int r2 = Math.min(nRows, r + Math.max(1, cell.getRowSpan()));
+                cell.setAnchor(new Rectangle2D.Double(left[c], top[r], left[c2] - left[c], top[r2] - top[r]));
+            }
+        }
+    }
+
+    private static double tableBottom(XSLFTable table) {
+        double bottom = Double.NEGATIVE_INFINITY;
+        for (XSLFTableRow row : table.getRows()) {
+            for (XSLFTableCell c : row.getCells()) {
+                Rectangle2D a = c == null ? null : c.getAnchor();
+                if (a != null) {
+                    bottom = Math.max(bottom, a.getMaxY());
+                }
+            }
+        }
+        return bottom;
+    }
+
+    /**
+     * Java2D surestime la hauteur du texte : les lignes du tableau grandissent plus que dans
+     * PowerPoint, et le bas du tableau (ex. derniere ligne) sort de la slide. Le cadre du
+     * tableau stocke dans le fichier est la hauteur reelle chez PowerPoint : si la hauteur
+     * calculee la depasse, l'interligne en pourcentage de toutes les cellules est reduit
+     * d'un meme facteur uniforme (dichotomie, plancher 65% absolu), police intacte.
+     */
+    static void calibrateTableToDeclaredHeight(XSLFTable table, List<XSLFTableCell> cells,
+            Graphics2D graphics, Rectangle2D frame, double declaredHeight) {
+        if (frame == null || declaredHeight <= 0) {
+            return;
+        }
+        double top = frame.getY();
+        // Jamais sous la somme des hauteurs de ligne enregistrees : aucun interligne ne peut les reduire.
+        double minRows = 0;
+        for (XSLFTableRow row : table.getRows()) {
+            minRows += row.getHeight();
+        }
+        // Marge de 3% (le dessin reel deborde un peu de la hauteur mesuree), sauf si les hauteurs
+        // enregistrees font foi (phase D) : les lignes seront alors imposees, la marge est inutile.
+        if (Math.abs(minRows - declaredHeight) > declaredHeight * 0.015) {
+            declaredHeight *= 0.97;
+        }
+        declaredHeight = Math.max(declaredHeight, minRows);
+        double current = tableBottom(table) - top;
+        if (Double.isInfinite(current) || current <= declaredHeight + 0.5) {
+            return;
+        }
+        Map<XSLFTextParagraph, Double> base = new java.util.HashMap<>();
+        for (XSLFTableCell cell : cells) {
+            for (XSLFTextParagraph para : cell.getTextParagraphs()) {
+                Double ls = para.getLineSpacing();
+                if (ls == null || ls > 0) {
+                    base.put(para, (ls == null || ls <= 0) ? 100.0 : ls);
+                }
+            }
+        }
+        if (base.isEmpty()) {
+            return;
+        }
+        double lo = 0.40;
+        double hi = 1.0;
+        double best = 0.40;
+        for (int i = 0; i < 12; i++) {
+            double mid = (lo + hi) / 2.0;
+            applyFactor(base, mid);
+            updateAnchors(table);
+            double h = tableBottom(table) - top;
+            if (h > declaredHeight) {
+                hi = mid;
+            } else {
+                lo = mid;
+                best = mid;
+                if (declaredHeight - h < 0.5) {
+                    break;
+                }
+            }
+        }
+        applyFactor(base, best);
+        updateAnchors(table);
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("Tableau {} : interligne recale (facteur uniforme {}%) - hauteur {}pt -> {}pt (declaree {}pt)",
+                    table.getShapeName(), Math.round(best * 100), Math.round(current),
+                    Math.round(tableBottom(table) - top), Math.round(declaredHeight));
+        }
+    }
+
+    private static void applyFactor(Map<XSLFTextParagraph, Double> base, double factor) {
+        for (Map.Entry<XSLFTextParagraph, Double> e : base.entrySet()) {
+            double v = e.getValue() * factor;
+            if (v < 65.0) {
+                v = Math.min(65.0, e.getValue());
+            }
+            e.getKey().setLineSpacing(v);
+        }
+    }
+
+    /**
+     * Reduit l'interligne en pourcentage des paragraphes d'une cellule dont le texte reel depasse
+     * son ancre, par pas de 2 %, sans toucher a la police ni aux retours a la ligne (plancher
+     * 65 %, comme la phase C). Prefere au retrecissement de police : quelques points de hauteur
+     * manquants s'absorbent dans l'interligne, alors qu'une police plus petite change les retours
+     * a la ligne et vide la cellule.
+     *
+     * @return {@code true} si la cellule deborde ENCORE apres cette reduction (il faut alors
+     *         {@link #shrinkToAnchor}).
+     */
+    static boolean tightenSpacingToAnchor(XSLFTableCell cell, Graphics2D graphics) {
+        Rectangle2D anchor = cell.getAnchor();
+        if (anchor == null || anchor.getHeight() <= 0) {
+            return false;
+        }
+        double textHeight = OverflowAwareTextFitter.measureTextHeightSafely(cell, graphics);
+        if (Double.isNaN(textHeight) || textHeight <= anchor.getHeight() + 0.3) {
+            return false;
+        }
+        Map<XSLFTextParagraph, Double> base = new java.util.HashMap<>();
+        for (XSLFTextParagraph para : cell.getTextParagraphs()) {
+            Double ls = para.getLineSpacing();
+            if (ls == null || ls > 0) {
+                base.put(para, (ls == null || ls <= 0) ? 100.0 : ls);
+            }
+        }
+        if (base.isEmpty()) {
+            return true;
+        }
+        for (double factor = 0.98; factor >= 0.65 && textHeight > anchor.getHeight() + 0.3; factor -= 0.02) {
+            applyFactor(base, factor);
+            textHeight = OverflowAwareTextFitter.measureTextHeightSafely(cell, graphics);
+            if (Double.isNaN(textHeight)) {
+                return false;
+            }
+        }
+        return textHeight > anchor.getHeight() + 0.3;
+    }
+
+    /**
+     * Retrecit par paliers la police d'une cellule dont le texte reel depasse STRICTEMENT son ancre
+     * (tolerance 0,3 pt), jusqu'a ce qu'il y tienne exactement - contrairement a
+     * {@link #shrinkIfStillOverflowing}, sans marge de securite : une cellule qui remplit sa ligne au
+     * plus juste n'est pas touchee.
+     */
+    static boolean shrinkToAnchor(XSLFTableCell cell, Graphics2D graphics) {
+        Rectangle2D anchor = cell.getAnchor();
+        if (anchor == null || anchor.getHeight() <= 0) {
+            return false;
+        }
+        double textHeight = OverflowAwareTextFitter.measureTextHeightSafely(cell, graphics);
+        if (Double.isNaN(textHeight) || textHeight <= anchor.getHeight() + 0.3) {
+            return false;
+        }
+        Map<XSLFTextRun, Double> baseline = OverflowAwareTextFitter.captureBaselineFontSizes(cell);
+        if (baseline.isEmpty()) {
+            return false;
+        }
+        double factor = 1.0;
+        int iter = 0;
+        boolean didShrink = false;
+        while (textHeight > anchor.getHeight() + 0.3 && factor > OverflowAwareTextFitter.MIN_SCALE
+                && iter < OverflowAwareTextFitter.MAX_ITER) {
+            factor -= OverflowAwareTextFitter.STEP;
+            for (Map.Entry<XSLFTextRun, Double> e : baseline.entrySet()) {
+                e.getKey().setFontSize(Math.max(1.0, e.getValue() * factor));
+            }
+            textHeight = OverflowAwareTextFitter.measureTextHeightSafely(cell, graphics);
+            if (Double.isNaN(textHeight)) {
+                break;
+            }
+            iter++;
+            didShrink = true;
+        }
+        return didShrink;
     }
 
     /**
@@ -176,7 +586,10 @@ public final class TableCellLineSpacingFixer {
             return false;
         }
 
-        double textHeight = cell.getTextHeight(graphics);
+        double textHeight = OverflowAwareTextFitter.measureTextHeightSafely(cell, graphics);
+        if (Double.isNaN(textHeight)) {
+            return false; // mesure impossible (bug JDK de justification)
+        }
         double targetHeight = anchor.getHeight() * OverflowAwareTextFitter.SAFETY_MARGIN;
         if (textHeight <= targetHeight) {
             return false;
@@ -196,7 +609,10 @@ public final class TableCellLineSpacingFixer {
             for (Map.Entry<XSLFTextRun, Double> e : baseline.entrySet()) {
                 e.getKey().setFontSize(Math.max(1.0, e.getValue() * factor));
             }
-            textHeight = cell.getTextHeight(graphics);
+            textHeight = OverflowAwareTextFitter.measureTextHeightSafely(cell, graphics);
+            if (Double.isNaN(textHeight)) {
+                break;
+            }
             iter++;
             didShrink = true;
         }

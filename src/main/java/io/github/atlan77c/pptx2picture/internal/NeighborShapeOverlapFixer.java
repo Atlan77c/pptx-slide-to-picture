@@ -316,8 +316,15 @@ public final class NeighborShapeOverlapFixer {
     private static final int SPACING_MAX_ITER = 10;
 
     private static final double FONT_STEP = 0.02;
-    private static final double FONT_MIN_SCALE = 0.25;
-    private static final int FONT_MAX_ITER = 38;
+    /**
+     * Plancher du repli police (2026-10) : 80 % (et non plus 25 %). Constate sur un
+     * fichier reel : une forme deja reduite par OverflowAwareTextFitter, chevauchant une
+     * banniere posee volontairement par-dessus, descendait a 3 pt (illisible). PowerPoint
+     * laisse ce texte a taille normale ; mieux vaut un leger chevauchement qu'un texte
+     * illisible. Au-dela du plancher, tout est restaure (taille et interligne d'origine).
+     */
+    private static final double FONT_MIN_SCALE = 0.80;
+    private static final int FONT_MAX_ITER = 10;
 
     private NeighborShapeOverlapFixer() {
     }
@@ -365,12 +372,25 @@ public final class NeighborShapeOverlapFixer {
             if (OverflowAwareTextFitter.isCalloutShape(ts)) {
                 continue;
             }
+            // Forme issue d'un SmartArt : le chevauchement avec une forme voisine est celui de PowerPoint
+            // (rendu en cache, voir SmartArtDrawingExpander) et ne doit pas faire reduire le texte.
+            if (SmartArtDrawingExpander.isExpandedShape(ts)) {
+                continue;
+            }
+            // Forme recalee sur sa hauteur declaree (voir OverflowAwareTextFitter, garde-fou
+            // "hauteur declaree") : son chevauchement d'ancres avec une forme voisine est voulu.
+            if (OverflowAwareTextFitter.isCalibratedToDeclared(ts)) {
+                continue;
+            }
             Rectangle2D anchor = ts.getAnchor();
             if (anchor == null || anchor.getHeight() <= 0) {
                 continue;
             }
 
-            double textHeight = ts.getTextHeight(graphics);
+            double textHeight = OverflowAwareTextFitter.measureTextHeightSafely(ts, graphics);
+            if (Double.isNaN(textHeight)) {
+                continue; // mesure impossible (bug JDK de justification) : forme laissee telle quelle
+            }
             // Voir Javadoc de la classe, section "Formes exemptees de l'elargissement
             // sommaire" : une forme que OverflowAwareTextFitter a deliberement exemptee
             // de tout retrecissement (y compris quand elle depasse sa propre ancre)
@@ -427,7 +447,11 @@ public final class NeighborShapeOverlapFixer {
                         for (Map.Entry<XSLFTextParagraph, Double> e : spacingBaseline.entrySet()) {
                             e.getKey().setLineSpacing(effectiveSpacing(e.getValue()) * spacingFactor);
                         }
-                        textHeight = ts.getTextHeight(graphics);
+                        textHeight = OverflowAwareTextFitter.measureTextHeightSafely(ts, graphics);
+                        if (Double.isNaN(textHeight)) {
+                            spacingAdjusted = true;
+                            break; // mesure impossible : colliding reste non nul -> tout est restaure plus bas
+                        }
                         colliding = findParagraphLevelCollision(ts, paragraphs, anchor, valign, allTextShapes, measurer, textHeight);
                         iter++;
                         spacingAdjusted = true;
@@ -443,7 +467,11 @@ public final class NeighborShapeOverlapFixer {
                         for (Map.Entry<XSLFTextRun, Double> e : fontBaseline.entrySet()) {
                             e.getKey().setFontSize(Math.max(1.0, e.getValue() * fontFactor));
                         }
-                        textHeight = ts.getTextHeight(graphics);
+                        textHeight = OverflowAwareTextFitter.measureTextHeightSafely(ts, graphics);
+                        if (Double.isNaN(textHeight)) {
+                            fontAdjusted = true;
+                            break; // mesure impossible : colliding reste non nul -> tout est restaure plus bas
+                        }
                         colliding = findParagraphLevelCollision(ts, paragraphs, anchor, valign, allTextShapes, measurer, textHeight);
                         iter++;
                         fontAdjusted = true;
@@ -699,7 +727,7 @@ public final class NeighborShapeOverlapFixer {
             for (int i = 0; i < desiredCount; i++) {
                 refreshParagraphValues(sourceParagraphs.get(i), current.get(i));
             }
-            return scratch.getTextHeight(graphics);
+            return OverflowAwareTextFitter.measureTextHeightSafely(scratch, graphics);
         }
 
         @Override
