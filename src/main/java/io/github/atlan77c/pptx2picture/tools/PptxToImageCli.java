@@ -11,6 +11,7 @@ import java.io.FileOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -120,6 +121,9 @@ public final class PptxToImageCli {
                 case "--broaden-autofit-exemption":
                     broadenAutofit = true;
                     break;
+                case "--debug":
+                    io.github.atlan77c.pptx2picture.internal.DebugLog.setEnabled(true);
+                    break;
                 default:
                     if (a.startsWith("--")) {
                         throw new UsageException("Option inconnue: " + a);
@@ -186,20 +190,41 @@ public final class PptxToImageCli {
             throw new UsageException("Impossible de creer le dossier de sortie: " + outFile.getAbsolutePath());
         }
 
-        int failures = 0;
-        for (int slide : slides) {
-            File target = singleFile
-                    ? outFile.getAbsoluteFile()
-                    : new File(outFile, String.format(Locale.ROOT, "%s_slide_%03d.%s", stem, slide, ext)).getAbsoluteFile();
-            try {
-                PptxSlideRenderer.renderSlideToFile(pptx, slide, target, options);
-                out.println(target.getPath());
-            } catch (Exception e) {
-                failures++;
-                err.println("Echec slide " + slide + ": " + describe(e));
+        // Le fichier est ouvert et analyse UNE SEULE FOIS pour toutes les slides demandees (voir
+        // PptxSlideRenderer#renderSlidesToFiles), au lieu d'une ouverture complete par slide.
+        int[] failures = {0};
+        Set<Integer> reported = new HashSet<>();
+        try {
+            PptxSlideRenderer.renderSlidesToFiles(pptx, slides,
+                    slide -> singleFile
+                            ? outFile.getAbsoluteFile()
+                            : new File(outFile, String.format(Locale.ROOT, "%s_slide_%03d.%s", stem, slide, ext)).getAbsoluteFile(),
+                    options,
+                    new PptxSlideRenderer.SlideRenderListener() {
+                        @Override
+                        public void onSuccess(int slideIndex, File target) {
+                            reported.add(slideIndex);
+                            out.println(target.getPath());
+                        }
+
+                        @Override
+                        public void onFailure(int slideIndex, Exception error) {
+                            reported.add(slideIndex);
+                            failures[0]++;
+                            err.println("Echec slide " + slideIndex + ": " + describe(error));
+                        }
+                    });
+        } catch (Exception e) {
+            // Fichier illisible a l'ouverture : meme contrat qu'avant (une ligne d'echec par slide
+            // demandee et pas encore signalee).
+            for (int slide : slides) {
+                if (!reported.contains(slide)) {
+                    failures[0]++;
+                    err.println("Echec slide " + slide + ": " + describe(e));
+                }
             }
         }
-        return failures == 0 ? EXIT_OK : EXIT_RENDER_FAILED;
+        return failures[0] == 0 ? EXIT_OK : EXIT_RENDER_FAILED;
     }
 
     private static String value(String[] args, int index, String option) throws UsageException {
@@ -327,6 +352,7 @@ public final class PptxToImageCli {
         s.println("  --jpeg-quality <0..1>  Qualite JPEG (defaut 0.92)");
         s.println("  --no-fix-text-overflow Desactive le correctif de debordement de texte");
         s.println("  --broaden-autofit-exemption  Option experimentale (voir RenderOptions)");
+        s.println("  --debug                      Journal de diagnostic sur stderr (ou -Dpptx2picture.debug=true / PPTX2PICTURE_DEBUG=1)");
         s.println("  -h, --help             Affiche cette aide");
         s.println();
         s.println("Sortie : un chemin de fichier produit par ligne sur stdout.");

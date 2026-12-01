@@ -31,6 +31,8 @@
 
     <poi.version>5.2.5</poi.version>
     <slf4j.version>2.0.13</slf4j.version>
+    <!-- Niveau de log slf4j-simple pour exec:exec : warn par defaut ; mvn compile exec:exec -Dpptx2picture.log.level=debug pour tout voir -->
+    <pptx2picture.log.level>warn</pptx2picture.log.level>
     <junit.version>5.10.2</junit.version>
     <batik.version>1.18</batik.version>
   </properties>
@@ -186,7 +188,7 @@
           <executable>java</executable>
           <classpathScope>test</classpathScope>
           <arguments>
-            <argument>-Dorg.slf4j.simpleLogger.defaultLogLevel=debug</argument>
+            <argument>-Dorg.slf4j.simpleLogger.defaultLogLevel=${pptx2picture.log.level}</argument>
             <argument>-classpath</argument>
             <classpath/>
             <argument>io.github.atlan77c.pptx2picture.tools.SlideExporterUI</argument>

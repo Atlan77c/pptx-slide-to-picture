@@ -142,6 +142,27 @@ public final class FontSubstitutionFixer {
         return fixed;
     }
 
+    /**
+     * Nom de police a utiliser pour dessiner du texte hors modele POI (ex. legende d'un
+     * graphique) : la police declaree si elle est installee, sinon son substitut connu s'il
+     * l'est, sinon la police declaree telle quelle. Meme logique que
+     * {@link #substituteIfMissing} (donc sans effet sur un poste ou la police est installee).
+     */
+    static String resolveFamily(String declared) {
+        if (declared == null || declared.trim().isEmpty()) {
+            return declared;
+        }
+        String lower = declared.toLowerCase(Locale.ROOT);
+        if (AVAILABLE_FONT_FAMILIES_LOWER.contains(lower)) {
+            return declared;
+        }
+        String substitute = KNOWN_SUBSTITUTES.get(lower);
+        if (substitute != null && AVAILABLE_FONT_FAMILIES_LOWER.contains(substitute.toLowerCase(Locale.ROOT))) {
+            return substitute;
+        }
+        return declared;
+    }
+
     private static boolean substituteIfMissing(XSLFTextRun run) {
         String declared = run.getFontFamily();
         if (declared == null || declared.trim().isEmpty()) {

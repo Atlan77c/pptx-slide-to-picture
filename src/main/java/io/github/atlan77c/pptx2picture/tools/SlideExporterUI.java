@@ -2,6 +2,7 @@ package io.github.atlan77c.pptx2picture.tools;
 
 import io.github.atlan77c.pptx2picture.PptxRenderException;
 import io.github.atlan77c.pptx2picture.PptxSlideRenderer;
+import io.github.atlan77c.pptx2picture.RenderOptions;
 
 import javax.swing.*;
 import java.awt.*;
@@ -43,6 +44,9 @@ public final class SlideExporterUI extends JFrame {
 
     private static final String DEFAULT_OUTPUT_FOLDER_NAME = "Downloads";
 
+    /** Dossier propose par defaut quand on clique sur "Parcourir" pour choisir le .pptx. */
+    private static final String DEFAULT_PPTX_BROWSE_FOLDER = "D:\\Lib_pptx_picture";
+
     private final JTextField pptxPathField = new JTextField();
     private final JLabel slideCountLabel = new JLabel(" ");
 
@@ -56,6 +60,8 @@ public final class SlideExporterUI extends JFrame {
 
     private final JTextField outputFolderField = new JTextField(defaultOutputFolder());
 
+    private final JCheckBox debugCheckBox = new JCheckBox(
+            "Journal de debug (affiche dans la console qui a lance l'outil)");
     private final JButton launchButton = new JButton("Exporter");
     private final JProgressBar progressBar = new JProgressBar();
     private final JTextArea statusArea = new JTextArea(6, 40);
@@ -165,6 +171,12 @@ public final class SlideExporterUI extends JFrame {
         c.gridwidth = 1;
         row++;
 
+        c.gridx = 0; c.gridy = row; c.gridwidth = 3;
+        debugCheckBox.setSelected(io.github.atlan77c.pptx2picture.internal.DebugLog.isEnabled());
+        panel.add(debugCheckBox, c);
+        c.gridwidth = 1;
+        row++;
+
         c.gridx = 0; c.gridy = row; c.gridwidth = 3; c.anchor = GridBagConstraints.EAST;
         launchButton.addActionListener(this::onLaunchExport);
         panel.add(launchButton, c);
@@ -204,6 +216,10 @@ public final class SlideExporterUI extends JFrame {
 
     private void onBrowsePptx(ActionEvent event) {
         JFileChooser chooser = new JFileChooser();
+        File defaultPptxFolder = new File(DEFAULT_PPTX_BROWSE_FOLDER);
+        if (defaultPptxFolder.isDirectory()) {
+            chooser.setCurrentDirectory(defaultPptxFolder);
+        }
         chooser.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter(
                 "Presentations PowerPoint (*.pptx)", "pptx"));
         if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) {
@@ -254,6 +270,7 @@ public final class SlideExporterUI extends JFrame {
             return; // message d'erreur deja affiche par resolveRequestedSlideIndexes()
         }
 
+        io.github.atlan77c.pptx2picture.internal.DebugLog.setEnabled(debugCheckBox.isSelected());
         runExportInBackground(pptxFile, outputFolder, slideIndexes);
     }
 
@@ -366,28 +383,42 @@ public final class SlideExporterUI extends JFrame {
                 // (RenderOptions.defaults(), via la surcharge a 3 arguments) pour tous les
                 // fichiers, y compris le slide 16 qui l'avait motive.
 
-                int done = 0;
-                for (int slideIndex : slideIndexes) {
-                    String fileName = String.format(Locale.ROOT, "%s_slide%0" + digits + "d.png",
-                            baseName, slideIndex);
-                    File outputFile = new File(outputFolder, fileName);
-                    try {
-                        // Chaque slide est isolee dans son propre try/catch : un echec
-                        // ponctuel (forme non supportee, etc.) n'interrompt pas le lot.
-                        PptxSlideRenderer.renderSlideToFile(pptxFile, slideIndex, outputFile);
-                        successCount++;
-                        publish("OK   slide " + slideIndex + " -> " + fileName);
-                    } catch (Exception e) {
-                        // Exception large et non plus limitee a PptxRenderException :
-                        // une erreur inattendue (pas seulement celles que la librairie
-                        // sait anticiper) ne doit pas non plus interrompre le lot ni
-                        // rester invisible - voir le meme choix dans loadSlideCountInBackground.
-                        failureCount++;
-                        publish("ECHEC slide " + slideIndex + " : " + e);
-                        e.printStackTrace();
-                    }
-                    done++;
-                    setProgress((int) (100.0 * done / slideIndexes.size()));
+                // Le fichier est ouvert et analyse UNE SEULE FOIS pour tout le lot (voir
+                // PptxSlideRenderer#renderSlidesToFiles) ; chaque slide reste isolee : un echec
+                // ponctuel (forme non supportee, etc.) n'interrompt pas le lot.
+                int[] done = {0};
+                try {
+                    PptxSlideRenderer.renderSlidesToFiles(pptxFile, slideIndexes,
+                            slideIndex -> new File(outputFolder, String.format(Locale.ROOT,
+                                    "%s_slide%0" + digits + "d.png", baseName, slideIndex)),
+                            RenderOptions.defaults(),
+                            new PptxSlideRenderer.SlideRenderListener() {
+                                @Override
+                                public void onSuccess(int slideIndex, File target) {
+                                    successCount++;
+                                    publish("OK   slide " + slideIndex + " -> " + target.getName());
+                                    done[0]++;
+                                    setProgress((int) (100.0 * done[0] / slideIndexes.size()));
+                                }
+
+                                @Override
+                                public void onFailure(int slideIndex, Exception e) {
+                                    // Exception large et non plus limitee a PptxRenderException :
+                                    // une erreur inattendue ne doit pas non plus interrompre le lot
+                                    // ni rester invisible - voir le meme choix dans loadSlideCountInBackground.
+                                    failureCount++;
+                                    publish("ECHEC slide " + slideIndex + " : " + e);
+                                    e.printStackTrace();
+                                    done[0]++;
+                                    setProgress((int) (100.0 * done[0] / slideIndexes.size()));
+                                }
+                            });
+                } catch (Exception e) {
+                    // Fichier illisible a l'ouverture : toutes les slides non traitees sont en echec.
+                    int remaining = slideIndexes.size() - successCount - failureCount;
+                    failureCount += remaining;
+                    publish("ECHEC (ouverture du fichier) : " + e);
+                    e.printStackTrace();
                 }
                 return null;
             }

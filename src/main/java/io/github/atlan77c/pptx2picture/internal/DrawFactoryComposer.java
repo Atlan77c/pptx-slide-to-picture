@@ -3,12 +3,14 @@ package io.github.atlan77c.pptx2picture.internal;
 import org.apache.poi.sl.draw.DrawConnectorShape;
 import org.apache.poi.sl.draw.DrawFactory;
 import org.apache.poi.sl.draw.DrawFreeformShape;
+import org.apache.poi.sl.draw.DrawGraphicalFrame;
 import org.apache.poi.sl.draw.DrawPictureShape;
 import org.apache.poi.sl.draw.DrawTextShape;
 import org.apache.poi.sl.draw.Drawable;
 import org.apache.poi.sl.draw.geom.CustomGeometry;
 import org.apache.poi.sl.usermodel.ConnectorShape;
 import org.apache.poi.sl.usermodel.FreeformShape;
+import org.apache.poi.sl.usermodel.GraphicalFrame;
 import org.apache.poi.sl.usermodel.PictureShape;
 import org.apache.poi.sl.usermodel.TextShape;
 import org.slf4j.Logger;
@@ -104,6 +106,13 @@ public final class DrawFactoryComposer {
             @Override
             public DrawConnectorShape getDrawable(ConnectorShape<?, ?> shape) {
                 return connectorFactory.getDrawable(shape);
+            }
+
+            @Override
+            public DrawGraphicalFrame getDrawable(GraphicalFrame<?, ?> frame) {
+                // Graphiques integres (radar...) : POI ne les dessine pas - voir ChartFrameRenderer.
+                DrawGraphicalFrame chart = ChartFrameRenderer.wrapIfQualifies(frame);
+                return chart != null ? chart : super.getDrawable(frame);
             }
 
             @Override

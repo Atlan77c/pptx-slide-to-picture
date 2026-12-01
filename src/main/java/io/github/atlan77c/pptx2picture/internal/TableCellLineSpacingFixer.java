@@ -176,7 +176,90 @@ public final class TableCellLineSpacingFixer {
         if (!pinned) {
             count += fitRowsToRealTextHeight(table, cells, graphics, frame, declaredHeight);
         }
+
+        // Phase F : le cadre enregistre est la hauteur REELLE du tableau chez PowerPoint (somme des
+        // lignes, grandies selon leur contenu) ; les formes posees a la main a cote des lignes (points
+        // de gravite, icones...) y sont alignees. Les phases C/E s'arretent sous ce cadre (marge de 3 %,
+        // lignes au besoin du texte Java2D) : l'ecart est redistribue pour que le bas du tableau et les
+        // lignes retombent la ou PowerPoint les dessine.
+        if (!pinned) {
+            distributeRemainingHeight(table, frame, declaredHeight);
+        }
+        logRowHeights(table, frame, declaredHeight, pinned);
         return count;
+    }
+
+    /** Ecart maximal (part du cadre) redistribue en phase F : au-dela, le cadre est juge peu fiable. */
+    static final double MAX_REDISTRIBUTED_SHARE = 0.20;
+
+    /**
+     * Phase F : repartit sur les lignes l'ecart entre le cadre declare et la somme actuelle des
+     * hauteurs, au prorata de ce dont chaque ligne a deja grandi par rapport a sa hauteur enregistree
+     * (une ligne que Java2D a du agrandir l'est aussi chez PowerPoint, en general davantage) ; a
+     * defaut, au prorata de la hauteur actuelle. Ne reduit jamais une ligne.
+     */
+    static void distributeRemainingHeight(XSLFTable table, Rectangle2D frame, double declaredHeight) {
+        if (frame == null || declaredHeight <= 0) {
+            return;
+        }
+        List<XSLFTableRow> rows = table.getRows();
+        int nRows = rows.size();
+        if (nRows == 0) {
+            return;
+        }
+        double[] current = new double[nRows];
+        double[] growth = new double[nRows];
+        double total = 0;
+        double totalGrowth = 0;
+        for (int r = 0; r < nRows; r++) {
+            for (XSLFTableCell c : rows.get(r).getCells()) {
+                Rectangle2D a = c == null ? null : c.getAnchor();
+                if (a != null && c.getRowSpan() == 1) {
+                    current[r] = Math.max(current[r], a.getHeight());
+                }
+            }
+            current[r] = Math.max(current[r], rows.get(r).getHeight());
+            growth[r] = Math.max(0, current[r] - rows.get(r).getHeight());
+            total += current[r];
+            totalGrowth += growth[r];
+        }
+        double leftover = declaredHeight - total;
+        if (leftover < 0.5 || leftover > declaredHeight * MAX_REDISTRIBUTED_SHARE) {
+            return;
+        }
+        double[] heights = new double[nRows];
+        for (int r = 0; r < nRows; r++) {
+            double weight = totalGrowth > 0.5 ? growth[r] / totalGrowth : current[r] / total;
+            heights[r] = current[r] + leftover * weight;
+        }
+        applyRowHeights(table, heights);
+    }
+
+    /** Journal a la demande (voir {@link DebugLog}) : hauteurs enregistrees / finales de chaque ligne. */
+    private static void logRowHeights(XSLFTable table, Rectangle2D frame, double declaredHeight, boolean pinned) {
+        if (!DebugLog.isEnabled()) {
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        double sumStored = 0;
+        double sumFinal = 0;
+        List<XSLFTableRow> rows = table.getRows();
+        for (int r = 0; r < rows.size(); r++) {
+            double stored = rows.get(r).getHeight();
+            double fin = 0;
+            for (XSLFTableCell c : rows.get(r).getCells()) {
+                Rectangle2D a = c == null ? null : c.getAnchor();
+                if (a != null && c.getRowSpan() == 1) {
+                    fin = Math.max(fin, a.getHeight());
+                }
+            }
+            sumStored += stored;
+            sumFinal += fin;
+            sb.append(String.format(java.util.Locale.ROOT, " L%d=%.1f/%.1f", r + 1, stored, fin));
+        }
+        DebugLog.log("Tableau %s : cadre declare %.1fpt, somme enregistree %.1fpt, somme finale %.1fpt, "
+                + "lignes imposees=%s ; lignes (enregistree/finale) :%s",
+                table.getShapeName(), declaredHeight, sumStored, sumFinal, pinned, sb);
     }
 
     /**

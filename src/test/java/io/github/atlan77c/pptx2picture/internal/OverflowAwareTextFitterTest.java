@@ -301,7 +301,10 @@ class OverflowAwareTextFitterTest {
         // hauteur legerement inferieure a l'anchor (marge de securite), verifiee
         // ici geometriquement plutot que visuellement.
         XSLFTextBox box = textBox(10, 20, 300, 50, "Texte assez long pour deborder legerement de sa boite d'origine et necessiter un retrecissement mesurable");
-        box.setTextAutofit(TextShape.TextAutofit.NORMAL);
+        // Autofit NON declare localement (POI retombe alors sur NORMAL) : depuis l'option A
+        // (2026-11-29), un <a:normAutofit> declare localement n'est plus recalcule par mesure.
+        clearLocalAutofit(box);
+        assertEquals(TextShape.TextAutofit.NORMAL, box.getTextAutofit());
         box.getTextParagraphs().get(0).getTextRuns().get(0).setFontSize(30.0);
 
         BufferedImage img = new BufferedImage(10, 10, BufferedImage.TYPE_INT_ARGB);
@@ -1039,6 +1042,58 @@ class OverflowAwareTextFitterTest {
         Object xmlObject = shape.getXmlObject();
         if (xmlObject instanceof CTShape) {
             ((CTShape) xmlObject).getNvSpPr().getCNvPr().setName(name);
+        }
+    }
+
+    private static void clearLocalAutofit(XSLFTextBox box) {
+        org.openxmlformats.schemas.drawingml.x2006.main.CTTextBodyProperties b =
+                ((CTShape) box.getXmlObject()).getTxBody().getBodyPr();
+        if (b.isSetNormAutofit()) {
+            b.unsetNormAutofit();
+        }
+        if (b.isSetNoAutofit()) {
+            b.unsetNoAutofit();
+        }
+        if (b.isSetSpAutoFit()) {
+            b.unsetSpAutoFit();
+        }
+    }
+
+    @Test
+    void localNormAutofitWithoutFontScale_isLeftAtFullSize_evenWhenMeasuredTextOverflows() throws IOException {
+        // Option A : <a:normAutofit/> declare localement, sans fontScale = PowerPoint a enregistre
+        // "aucune reduction". La mesure Java2D (qui surestime) ne doit plus ecraser le texte.
+        XSLFTextBox box = textBox(10, 20, 300, 50, "Texte assez long pour deborder legerement de sa boite d'origine et necessiter un retrecissement mesurable");
+        box.setTextAutofit(TextShape.TextAutofit.NORMAL);
+        box.getTextParagraphs().get(0).getTextRuns().get(0).setFontSize(30.0);
+        BufferedImage img = new BufferedImage(10, 10, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D graphics = img.createGraphics();
+        try {
+            assertTrue(box.getTextHeight(graphics) > box.getAnchor().getHeight(), "precondition : debordement mesure");
+            OverflowAwareTextFitter.fitOverflowingText(slide, graphics);
+            assertEquals(30.0, box.getTextParagraphs().get(0).getTextRuns().get(0).getFontSize(), 0.001);
+        } finally {
+            graphics.dispose();
+        }
+    }
+
+    @Test
+    void localNormAutofitWithFontScale_leavesTheStoredScaleToPoiAndDoesNotShrinkAgain() throws IOException {
+        // POI applique deja fontScale a getFontSize() : le correctif ne doit ni le re-appliquer
+        // ni le recalculer par mesure (taille brute du fichier inchangee).
+        XSLFTextBox box = textBox(10, 20, 300, 50, "Texte");
+        box.setTextAutofit(TextShape.TextAutofit.NORMAL);
+        box.getTextParagraphs().get(0).getTextRuns().get(0).setFontSize(20.0);
+        ((CTShape) box.getXmlObject()).getTxBody().getBodyPr().getNormAutofit().setFontScale(62500);
+        BufferedImage img = new BufferedImage(10, 10, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D graphics = img.createGraphics();
+        try {
+            double before = box.getTextParagraphs().get(0).getTextRuns().get(0).getFontSize();
+            OverflowAwareTextFitter.fitOverflowingText(slide, graphics);
+            assertEquals(before, box.getTextParagraphs().get(0).getTextRuns().get(0).getFontSize(), 0.001);
+            assertEquals(12.5, before, 0.001);
+        } finally {
+            graphics.dispose();
         }
     }
 }

@@ -13,6 +13,7 @@ import io.github.atlan77c.pptx2picture.internal.OverflowAwareTextFitter;
 import io.github.atlan77c.pptx2picture.internal.OversizedWhitespaceRunFixer;
 import io.github.atlan77c.pptx2picture.internal.RightAlignedIndentFixer;
 import io.github.atlan77c.pptx2picture.internal.RoundedShapeAnchorFixer;
+import io.github.atlan77c.pptx2picture.internal.SmallCapsFixer;
 import io.github.atlan77c.pptx2picture.internal.SymbolFontRunFixer;
 import io.github.atlan77c.pptx2picture.internal.TableCellLineSpacingFixer;
 import io.github.atlan77c.pptx2picture.internal.TableStyleBorderFixer;
@@ -21,7 +22,19 @@ import org.apache.batik.dom.GenericDOMImplementation;
 import org.apache.batik.svggen.SVGGraphics2D;
 import org.apache.poi.sl.draw.HorizontalOverflowLineBreakFixer;
 import org.apache.poi.openxml4j.util.ZipSecureFile;
+import org.apache.poi.ooxml.POIXMLTypeLoader;
+import org.apache.poi.openxml4j.exceptions.OpenXML4JException;
+import org.apache.poi.openxml4j.opc.OPCPackage;
+import org.apache.poi.openxml4j.opc.PackageAccess;
+import org.apache.poi.openxml4j.opc.PackagePart;
+import org.apache.poi.openxml4j.opc.PackageRelationshipTypes;
+import org.apache.xmlbeans.XmlException;
+import org.openxmlformats.schemas.presentationml.x2006.main.CTPresentation;
+import org.openxmlformats.schemas.presentationml.x2006.main.PresentationDocument;
 import org.apache.poi.xslf.usermodel.XMLSlideShow;
+import org.apache.poi.xslf.usermodel.XSLFSlideMaster;
+import org.apache.poi.xslf.usermodel.XSLFTheme;
+import org.openxmlformats.schemas.drawingml.x2006.main.CTOfficeStyleSheet;
 import org.apache.poi.xslf.usermodel.XSLFShape;
 import org.apache.poi.xslf.usermodel.XSLFSlide;
 import org.apache.poi.xslf.usermodel.XSLFTextParagraph;
@@ -51,9 +64,14 @@ import java.io.InputStream;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
+import java.util.Collection;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.function.IntFunction;
 
 /**
  * Convertit une slide d'un fichier PowerPoint ({@code .pptx}) en image
@@ -146,16 +164,8 @@ public final class PptxSlideRenderer {
      *                              cas d'erreur interne de rendu.
      */
     public static BufferedImage renderSlide(File pptxFile, int slideIndex, RenderOptions options) throws PptxRenderException {
-        return renderWithSlide(pptxFile, slideIndex, options, (slide, pageSize, width, height) -> {
-            BufferedImage img = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
-            Graphics2D graphics = img.createGraphics();
-            try {
-                paintSlide(graphics, slide, pageSize, options, width, height, slideIndex);
-            } finally {
-                graphics.dispose();
-            }
-            return img;
-        });
+        return renderWithSlide(pptxFile, slideIndex, options,
+                (slide, pageSize, width, height) -> paintToImage(slide, pageSize, width, height, options, slideIndex));
     }
 
     /**
@@ -170,23 +180,8 @@ public final class PptxSlideRenderer {
      *                              cas d'erreur interne de rendu/serialisation.
      */
     public static String renderSlideAsSvg(File pptxFile, int slideIndex, RenderOptions options) throws PptxRenderException {
-        return renderWithSlide(pptxFile, slideIndex, options, (slide, pageSize, width, height) -> {
-            DOMImplementation domImpl = GenericDOMImplementation.getDOMImplementation();
-            Document document = domImpl.createDocument(SVG_NAMESPACE_URI, "svg", null);
-            SVGGraphics2D svgGraphics = new SVGGraphics2D(document);
-            svgGraphics.setSVGCanvasSize(new Dimension(width, height));
-            try {
-                paintSlide(svgGraphics, slide, pageSize, options, width, height, slideIndex);
-                try (Writer writer = new java.io.StringWriter()) {
-                    // useCSS=true : styles factorises en attributs "style" plutot que
-                    // repetes sur chaque element, document SVG plus compact.
-                    svgGraphics.stream(writer, true);
-                    return writer.toString();
-                }
-            } finally {
-                svgGraphics.dispose();
-            }
-        });
+        return renderWithSlide(pptxFile, slideIndex, options,
+                (slide, pageSize, width, height) -> paintToSvg(slide, pageSize, width, height, options, slideIndex));
     }
 
     /** Equivalent a {@link #renderSlideToFile(File, int, File, RenderOptions)} avec {@link RenderOptions#defaults()} (produit un PNG). */
@@ -208,11 +203,7 @@ public final class PptxSlideRenderer {
         switch (options.getFormat()) {
             case SVG: {
                 String svg = renderSlideAsSvg(pptxFile, slideIndex, options);
-                try (Writer writer = new OutputStreamWriter(new FileOutputStream(outputFile), StandardCharsets.UTF_8)) {
-                    writer.write(svg);
-                } catch (IOException e) {
-                    throw new PptxRenderException("Impossible d'ecrire le fichier SVG de sortie: " + outputFile, e);
-                }
+                writeSvg(svg, outputFile);
                 break;
             }
             case JPEG: {
@@ -223,13 +214,184 @@ public final class PptxSlideRenderer {
             case PNG:
             default: {
                 BufferedImage pngImage = renderSlide(pptxFile, slideIndex, options);
-                try (FileOutputStream out = new FileOutputStream(outputFile)) {
-                    ImageIO.write(pngImage, "png", out);
-                } catch (IOException e) {
-                    throw new PptxRenderException("Impossible d'ecrire l'image PNG de sortie: " + outputFile, e);
-                }
+                writePng(pngImage, outputFile);
                 break;
             }
+        }
+    }
+
+    /**
+     * Recoit le resultat de chaque slide traitee par {@link #renderSlidesToFiles} : un echec sur une
+     * slide n'interrompt pas le lot, il est simplement signale ici.
+     */
+    public interface SlideRenderListener {
+        /** La slide {@code slideIndex} (base 1) a ete rendue et ecrite dans {@code target}. */
+        void onSuccess(int slideIndex, File target);
+
+        /** Le rendu ou l'ecriture de la slide {@code slideIndex} (base 1) a echoue ; le lot continue. */
+        void onFailure(int slideIndex, Exception error);
+    }
+
+    /**
+     * Rend plusieurs slides d'un meme fichier en n'ouvrant (et n'analysant) le fichier QU'UNE SEULE
+     * FOIS, au lieu d'une ouverture complete par slide comme le fait {@link #renderSlideToFile}.
+     * Le resultat de chaque slide est identique a celui de {@link #renderSlideToFile} (meme pipeline de
+     * rendu, memes options, memes formats de sortie).
+     *
+     * <p>Chaque slide n'est rendue qu'UNE SEULE FOIS : les correctifs de rendu modifient le modele de
+     * la slide en memoire, la rendre deux fois dans la meme ouverture donnerait un resultat different.
+     * Les indices repetes dans {@code slideIndexes} sont donc ignores apres leur premiere occurrence.
+     *
+     * @param slideIndexes slides a rendre, en base 1, dans l'ordre de traitement.
+     * @param targetFor    fournit le fichier de sortie de chaque slide.
+     * @param listener     informe du succes ou de l'echec de chaque slide (un echec n'arrete pas le lot).
+     * @throws PptxRenderException si le fichier pptx lui-meme est illisible/invalide (aucune slide traitee).
+     */
+    public static void renderSlidesToFiles(File pptxFile, Collection<Integer> slideIndexes,
+                                           IntFunction<File> targetFor, RenderOptions options,
+                                           SlideRenderListener listener) throws PptxRenderException {
+        Objects.requireNonNull(pptxFile, "pptxFile");
+        Objects.requireNonNull(slideIndexes, "slideIndexes");
+        Objects.requireNonNull(targetFor, "targetFor");
+        Objects.requireNonNull(options, "options");
+        Objects.requireNonNull(listener, "listener");
+
+        try (InputStream fis = openPresentation(pptxFile);
+             XMLSlideShow ppt = new XMLSlideShow(fis)) {
+
+            List<XSLFSlide> slides = ppt.getSlides();
+            Dimension pageSize = ppt.getPageSize();
+            float scale = options.getScale();
+            int width = Math.round(pageSize.width * scale);
+            int height = Math.round(pageSize.height * scale);
+            SharedThemeGuard themeGuard = new SharedThemeGuard(ppt);
+
+            for (int slideIndex : new LinkedHashSet<>(slideIndexes)) {
+                File target = targetFor.apply(slideIndex);
+                try {
+                    if (slideIndex < 1 || slideIndex > slides.size()) {
+                        throw new PptxRenderException(String.format(
+                                "Index de slide invalide: %d (le fichier contient %d slide(s), index attendu entre 1 et %d)",
+                                slideIndex, slides.size(), slides.size()));
+                    }
+                    renderToFile(slides.get(slideIndex - 1), pageSize, width, height, options, slideIndex, target);
+                } catch (PptxRenderException e) {
+                    listener.onFailure(slideIndex, e);
+                    continue;
+                } catch (IOException | RuntimeException e) {
+                    listener.onFailure(slideIndex, new PptxRenderException(
+                            "Erreur lors du rendu de la slide " + slideIndex + " de " + pptxFile, e));
+                    continue;
+                } finally {
+                    // Chaque slide doit partir du meme etat partage que dans une ouverture dediee.
+                    themeGuard.restoreIfModified();
+                }
+                listener.onSuccess(slideIndex, target);
+            }
+        } catch (IOException e) {
+            throw new PptxRenderException("Impossible de lire le fichier pptx: " + pptxFile, e);
+        } catch (RuntimeException e) {
+            throw new PptxRenderException("Erreur lors de l'ouverture de " + pptxFile, e);
+        }
+    }
+
+    /**
+     * Protege le theme (partage par toutes les slides d'un meme masque) contre les modifications
+     * faites pendant le rendu d'UNE slide, pour qu'elles ne se propagent pas aux slides suivantes
+     * d'une meme ouverture de fichier. Cas constate : {@link FontSubstitutionFixer} (sur une machine
+     * ou une police du theme, ex. Calibri, n'est pas installee) fait reecrire la police du theme
+     * par POI (« Calibri » devient « Carlito ») ; les slides suivantes heritaient alors d'un theme
+     * deja modifie et se rendaient differemment d'un rendu en ouverture dediee (29 images sur 488).
+     * Aucun effet quand le rendu ne modifie pas le theme (poste ou les polices sont installees).
+     */
+    private static final class SharedThemeGuard {
+        private final Map<XSLFTheme, CTOfficeStyleSheet> pristine = new IdentityHashMap<>();
+        private final Map<XSLFTheme, String> pristineText = new IdentityHashMap<>();
+
+        SharedThemeGuard(XMLSlideShow ppt) {
+            for (XSLFSlideMaster master : ppt.getSlideMasters()) {
+                XSLFTheme theme = master.getTheme();
+                if (theme != null && theme.getXmlObject() != null && !pristine.containsKey(theme)) {
+                    pristine.put(theme, (CTOfficeStyleSheet) theme.getXmlObject().copy());
+                    pristineText.put(theme, theme.getXmlObject().xmlText());
+                }
+            }
+        }
+
+        void restoreIfModified() {
+            for (Map.Entry<XSLFTheme, CTOfficeStyleSheet> e : pristine.entrySet()) {
+                XSLFTheme theme = e.getKey();
+                if (!pristineText.get(theme).equals(theme.getXmlObject().xmlText())) {
+                    theme.getXmlObject().set(e.getValue());
+                }
+            }
+        }
+    }
+
+    /** Rend une slide deja ouverte et ecrit le resultat dans {@code target}, au format de {@code options}. */
+    private static void renderToFile(XSLFSlide slide, Dimension pageSize, int width, int height,
+                                     RenderOptions options, int slideIndex, File target)
+            throws IOException, PptxRenderException {
+        switch (options.getFormat()) {
+            case SVG:
+                writeSvg(paintToSvg(slide, pageSize, width, height, options, slideIndex), target);
+                break;
+            case JPEG:
+                writeJpeg(paintToImage(slide, pageSize, width, height, options, slideIndex), target, options.getJpegQuality());
+                break;
+            case PNG:
+            default:
+                writePng(paintToImage(slide, pageSize, width, height, options, slideIndex), target);
+                break;
+        }
+    }
+
+    /** Peint une slide deja ouverte dans une nouvelle image raster. */
+    private static BufferedImage paintToImage(XSLFSlide slide, Dimension pageSize, int width, int height,
+                                              RenderOptions options, int slideIndex) {
+        BufferedImage img = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D graphics = img.createGraphics();
+        try {
+            paintSlide(graphics, slide, pageSize, options, width, height, slideIndex);
+        } finally {
+            graphics.dispose();
+        }
+        return img;
+    }
+
+    /** Peint une slide deja ouverte et retourne le document SVG complet. */
+    private static String paintToSvg(XSLFSlide slide, Dimension pageSize, int width, int height,
+                                     RenderOptions options, int slideIndex) throws IOException {
+        DOMImplementation domImpl = GenericDOMImplementation.getDOMImplementation();
+        Document document = domImpl.createDocument(SVG_NAMESPACE_URI, "svg", null);
+        SVGGraphics2D svgGraphics = new SVGGraphics2D(document);
+        svgGraphics.setSVGCanvasSize(new Dimension(width, height));
+        try {
+            paintSlide(svgGraphics, slide, pageSize, options, width, height, slideIndex);
+            try (Writer writer = new java.io.StringWriter()) {
+                // useCSS=true : styles factorises en attributs "style" plutot que
+                // repetes sur chaque element, document SVG plus compact.
+                svgGraphics.stream(writer, true);
+                return writer.toString();
+            }
+        } finally {
+            svgGraphics.dispose();
+        }
+    }
+
+    private static void writePng(BufferedImage image, File outputFile) throws PptxRenderException {
+        try (FileOutputStream out = new FileOutputStream(outputFile)) {
+            ImageIO.write(image, "png", out);
+        } catch (IOException e) {
+            throw new PptxRenderException("Impossible d'ecrire l'image PNG de sortie: " + outputFile, e);
+        }
+    }
+
+    private static void writeSvg(String svg, File outputFile) throws PptxRenderException {
+        try (Writer writer = new OutputStreamWriter(new FileOutputStream(outputFile), StandardCharsets.UTF_8)) {
+            writer.write(svg);
+        } catch (IOException e) {
+            throw new PptxRenderException("Impossible d'ecrire le fichier SVG de sortie: " + outputFile, e);
         }
     }
 
@@ -241,10 +403,21 @@ public final class PptxSlideRenderer {
      */
     public static int getSlideCount(File pptxFile) throws PptxRenderException {
         Objects.requireNonNull(pptxFile, "pptxFile");
-        try (InputStream fis = new FileInputStream(pptxFile);
-             XMLSlideShow ppt = new XMLSlideShow(fis)) {
-            return ppt.getSlides().size();
-        } catch (IOException e) {
+        // Lecture legere : seul ppt/presentation.xml est analyse (liste des <p:sldId>), au lieu de
+        // charger et parser toutes les slides, themes et layouts comme le fait XMLSlideShow. Le
+        // resultat est le meme (XMLSlideShow#getSlides() est construit a partir de cette liste) et
+        // le paquet est toujours ouvert via POI, donc les garde-fous ZipSecureFile restent actifs.
+        try (OPCPackage pkg = OPCPackage.open(pptxFile, PackageAccess.READ)) {
+            List<PackagePart> mainParts = pkg.getPartsByRelationshipType(PackageRelationshipTypes.CORE_DOCUMENT);
+            if (mainParts.isEmpty()) {
+                throw new PptxRenderException("Fichier pptx invalide (document principal absent): " + pptxFile);
+            }
+            try (InputStream in = mainParts.get(0).getInputStream()) {
+                CTPresentation presentation = PresentationDocument.Factory
+                        .parse(in, POIXMLTypeLoader.DEFAULT_XML_OPTIONS).getPresentation();
+                return presentation.isSetSldIdLst() ? presentation.getSldIdLst().sizeOfSldIdArray() : 0;
+            }
+        } catch (IOException | OpenXML4JException | XmlException e) {
             throw new PptxRenderException("Impossible de lire le fichier pptx: " + pptxFile, e);
         }
     }
@@ -315,6 +488,15 @@ public final class PptxSlideRenderer {
         if (symbolRunsFixed > 0 && LOG.isDebugEnabled()) {
             LOG.debug("{} run(s) de police symbole (Wingdings/Webdings...) scinde(s) pour corriger du texte illisible (slide {})",
                     symbolRunsFixed, slideIndex);
+        }
+
+        // Petites majuscules (cap="small") : POI les rend en minuscules a taille normale (voir Javadoc
+        // de SmallCapsFixer). Place apres SymbolFontRunFixer et avant tous les correctifs qui mesurent
+        // le texte, pour qu'ils voient l'aspect reel (capitales reduites).
+        int smallCapsFixed = SmallCapsFixer.fixSmallCaps(slide);
+        if (smallCapsFixed > 0 && LOG.isDebugEnabled()) {
+            LOG.debug("{} run(s) en petites majuscules rendu(s) en capitales reduites (slide {})",
+                    smallCapsFixed, slideIndex);
         }
 
         // Independant de SymbolFontRunFixer ci-dessus : celui-ci corrige les polices

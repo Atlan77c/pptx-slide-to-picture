@@ -10,10 +10,17 @@ import org.apache.poi.xslf.usermodel.XSLFShape;
 import org.apache.poi.xslf.usermodel.XSLFSlide;
 import org.apache.poi.xslf.usermodel.XSLFTextBox;
 import org.apache.poi.xslf.usermodel.XSLFTextParagraph;
+import org.openxmlformats.schemas.presentationml.x2006.main.CTPlaceholder;
+import org.apache.poi.xslf.usermodel.XSLFSlideLayout;
+import org.apache.poi.xslf.usermodel.XSLFSheet;
 import org.apache.poi.xslf.usermodel.XSLFTextRun;
 import org.apache.poi.xslf.usermodel.XSLFTextShape;
 import org.openxmlformats.schemas.drawingml.x2006.main.CTTextBody;
 import org.openxmlformats.schemas.drawingml.x2006.main.CTTextBodyProperties;
+import org.openxmlformats.schemas.drawingml.x2006.main.CTRegularTextRun;
+import org.openxmlformats.schemas.drawingml.x2006.main.CTTextNormalAutofit;
+import org.openxmlformats.schemas.drawingml.x2006.main.CTTextCharacterProperties;
+import org.openxmlformats.schemas.drawingml.x2006.main.CTTextParagraph;
 import org.openxmlformats.schemas.presentationml.x2006.main.CTShape;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -910,6 +917,33 @@ public final class OverflowAwareTextFitter {
                 }
             }
 
+            // Sixieme garde-fou (2026-11-30) : forme spAutoFit enregistree sur UNE seule ligne par
+            // PowerPoint (hauteur stockee = 1 ligne) mais que Java2D coupe sur plusieurs lignes
+            // (ex. titre en gras d'une famille "Light" a 99 % de la largeur). Voir fitSingleLineSpAutoFit.
+            if (autofit == TextShape.TextAutofit.SHAPE && ts.getWordWrap()
+                    && !SmartArtDrawingExpander.isExpandedShape(ts)) {
+                if (fitSingleLineSpAutoFit(ts, anchor, graphics)) {
+                    count++;
+                }
+            }
+
+            // Option A (2026-11-29) : une forme dont le <a:normAutofit> est declare LOCALEMENT
+            // reflete l'etat enregistre par PowerPoint (fontScale / lnSpcReduction ; absents =
+            // aucune reduction). POI applique DEJA ces deux valeurs au rendu (XSLFTextRun#getFontSize
+            // et XSLFTextParagraph#getLineSpacing) : PowerPoint ne recalcule pas ce facteur a
+            // l'ouverture, donc on ne le re-deduit pas d'une mesure Java2D, qui surestime la hauteur
+            // (paragraphes vides mesures a la taille du masque, espacements constants...) et
+            // ecrasait ces textes (ex. 36 % au lieu de 100 %). Seule la taille des lignes vides est
+            // corrigee (voir normalizeEmptyParagraphSizes).
+            // Meme raisonnement quand le normAutofit est HERITE (modele/masque) et que le bodyPr local
+            // est vide : PowerPoint ecrit toujours son facteur dans le bodyPr de la diapositive, donc
+            // un bodyPr sans autofit = aucune reduction enregistree (voir isNormAutofitInherited).
+            if (autofit == TextShape.TextAutofit.NORMAL
+                    && (isNormAutofitDeclaredLocally(ts) || isNormAutofitInherited(ts))) {
+                normalizeEmptyParagraphSizes(ts);
+                continue;
+            }
+
             // Troisieme garde-fou (NONE) : un paragraphe entierement vide EN FIN DE BLOC
             // n'a aucun contenu visible mais gonfle ts.getTextHeight(graphics) comme
             // s'il s'agissait d'une ligne reelle - voir Javadoc de la classe (et son
@@ -1375,6 +1409,117 @@ public final class OverflowAwareTextFitter {
         }
     }
 
+    /** Plancher du retrecissement du garde-fou "spAutoFit une ligne" (90 % de la police d'origine). */
+    static final double SINGLE_LINE_MIN_SCALE = 0.90;
+
+    /**
+     * Garde-fou "spAutoFit declare sur une ligne" : si la hauteur ENREGISTREE de la forme correspond
+     * a une seule ligne de texte (PowerPoint ayant lui-meme calcule cette hauteur pour {@code
+     * spAutoFit}) alors que la mesure Java2D coupe le texte sur plusieurs lignes, on reduit
+     * legerement la police (pas {@link #STEP}, plancher {@link #SINGLE_LINE_MIN_SCALE}) jusqu'a
+     * retrouver une seule ligne. Si le plancher ne suffit pas, la taille d'origine est restauree.
+     * Journal detaille via {@link DebugLog} (active a la demande).
+     *
+     * @return {@code true} si la police a ete reduite
+     */
+    static boolean fitSingleLineSpAutoFit(XSLFTextShape ts, Rectangle2D anchor, Graphics2D graphics) {
+        List<XSLFTextParagraph> paragraphs = ts.getTextParagraphs();
+        int nonEmpty = 0;
+        for (XSLFTextParagraph p : paragraphs) {
+            if (isVisibleParagraph(p)) {
+                nonEmpty++;
+            }
+        }
+        if (nonEmpty != 1) {
+            return false;
+        }
+        Map<XSLFTextRun, Double> baseline = captureBaselineFontSizes(ts);
+        if (baseline.isEmpty()) {
+            return false;
+        }
+        double maxSize = 0;
+        for (Double d : baseline.values()) {
+            maxSize = Math.max(maxSize, d);
+        }
+        double insets = ts.getTopInset() + ts.getBottomInset();
+        double declaredText = anchor.getHeight() - insets;
+        // Hauteur d'une ligne ~ 1,2 x police : "une ligne declaree" = moins de 1,5 ligne.
+        if (declaredText <= 0 || declaredText >= maxSize * 1.2 * 1.5) {
+            return false;
+        }
+        double h = measureTextHeightSafely(ts, graphics);
+        double h1 = measureSingleLineHeight(ts, anchor, graphics);
+        if (Double.isNaN(h) || Double.isNaN(h1)) {
+            return false;
+        }
+        boolean wraps = h > h1 + 0.5 * maxSize;
+        if (DebugLog.isEnabled()) {
+            DebugLog.log("%s : spAutoFit 1 ligne declaree (hauteur %.1fpt, texte %.1fpt) ; largeur utile %.1fpt, "
+                    + "largeur du texte sur une ligne %.1fpt ; hauteur mesuree %.1fpt vs 1 ligne %.1fpt -> %s",
+                    ts.getShapeName(), anchor.getHeight(), declaredText,
+                    anchor.getWidth() - ts.getLeftInset() - ts.getRightInset(),
+                    measureSingleLineWidth(ts, graphics), h, h1, wraps ? "COUPE sur plusieurs lignes" : "une ligne OK");
+        }
+        if (!wraps) {
+            return false;
+        }
+        double factor = 1.0;
+        boolean fits = false;
+        while (factor - STEP >= SINGLE_LINE_MIN_SCALE - 1e-9) {
+            factor -= STEP;
+            for (Map.Entry<XSLFTextRun, Double> e : baseline.entrySet()) {
+                e.getKey().setFontSize(Math.max(1.0, e.getValue() * factor));
+            }
+            double hh = measureTextHeightSafely(ts, graphics);
+            double hh1 = measureSingleLineHeight(ts, anchor, graphics);
+            if (!Double.isNaN(hh) && !Double.isNaN(hh1) && hh <= hh1 + 0.5 * maxSize) {
+                fits = true;
+                break;
+            }
+        }
+        if (!fits) {
+            for (Map.Entry<XSLFTextRun, Double> e : baseline.entrySet()) {
+                e.getKey().setFontSize(e.getValue());
+            }
+            DebugLog.log("%s : toujours sur plusieurs lignes a %d%% -> taille restauree",
+                    ts.getShapeName(), Math.round(SINGLE_LINE_MIN_SCALE * 100));
+            return false;
+        }
+        DebugLog.log("%s : police reduite a %d%% pour tenir sur une ligne", ts.getShapeName(),
+                Math.round(factor * 100));
+        return true;
+    }
+
+    /** Hauteur mesuree du texte avec une ancre tres large (donc sans retour a la ligne). */
+    private static double measureSingleLineHeight(XSLFTextShape ts, Rectangle2D anchor, Graphics2D graphics) {
+        Rectangle2D wide = new Rectangle2D.Double(anchor.getX(), anchor.getY(), anchor.getWidth() * 20, anchor.getHeight());
+        ts.setAnchor(wide);
+        try {
+            return measureTextHeightSafely(ts, graphics);
+        } finally {
+            ts.setAnchor(anchor);
+        }
+    }
+
+    /** Largeur (pt) du texte sur une ligne, runs en gras compris (diagnostic). */
+    private static double measureSingleLineWidth(XSLFTextShape ts, Graphics2D graphics) {
+        double w = 0;
+        for (XSLFTextParagraph para : ts.getTextParagraphs()) {
+            for (XSLFTextRun run : para.getTextRuns()) {
+                String t = run.getRawText();
+                Double size = run.getFontSize();
+                if (t == null || t.isEmpty() || size == null) {
+                    continue;
+                }
+                String fam = run.getFontFamily() != null ? run.getFontFamily() : DEFAULT_FONT_FAMILY;
+                int style = (run.isBold() ? Font.BOLD : Font.PLAIN) | (run.isItalic() ? Font.ITALIC : Font.PLAIN);
+                Font f = new Font(fam, style, 12).deriveFont(size.floatValue());
+                w += graphics.getFontMetrics(f).stringWidth(t);
+            }
+        }
+        return w;
+    }
+
     /**
      * Plus grand ecart de largeur, parmi tous les mots des runs EN GRAS de
      * {@code ts}, entre la largeur reelle du mot (police en gras, celle
@@ -1650,6 +1795,151 @@ public final class OverflowAwareTextFitter {
             }
         }
         return false; // forme entierement vide : hors de portee de ce garde-fou
+    }
+
+    /**
+     * Fixe la taille de {@code endParaRPr} des paragraphes sans run a la taille qu'un run de ce
+     * paragraphe aurait reellement (heritage forme/modele/masque resolu comme pour un run ; la
+     * valeur lue est deja celle apres fontScale, POI l'appliquant a getFontSize). Ne touche pas un {@code endParaRPr} qui porte deja {@code sz}.
+     */
+    private static void normalizeEmptyParagraphSizes(XSLFTextShape ts) {
+        for (XSLFTextParagraph para : ts.getTextParagraphs()) {
+            if (!para.getTextRuns().isEmpty()) {
+                continue;
+            }
+            CTTextParagraph ct = para.getXmlObject();
+            if (ct.isSetEndParaRPr() && ct.getEndParaRPr().isSetSz()) {
+                continue;
+            }
+            // Taille heritee (forme/modele/masque) lue sur un run du MEME niveau qui n'a pas de
+            // taille explicite : elle est resolue comme le serait celle d'un run de cette ligne
+            // vide. Aucun run n'est cree ni modifie (la liste de runs de POI est mise en cache).
+            double size = inheritedRunSize(ts, para.getIndentLevel());
+            if (size > 0) {
+                CTTextCharacterProperties end = ct.isSetEndParaRPr() ? ct.getEndParaRPr() : ct.addNewEndParaRPr();
+                end.setSz((int) Math.round(size * 100.0));
+            }
+        }
+    }
+
+    private static double inheritedRunSize(XSLFTextShape ts, int level) {
+        for (XSLFTextParagraph other : ts.getTextParagraphs()) {
+            if (other.getIndentLevel() != level) {
+                continue;
+            }
+            for (XSLFTextRun run : other.getTextRuns()) {
+                CTRegularTextRun r = (CTRegularTextRun) run.getXmlObject();
+                boolean explicit = r.isSetRPr() && r.getRPr().isSetSz();
+                if (!explicit && !run.getRawText().isEmpty()) {
+                    Double size = run.getFontSize();
+                    if (size != null && size > 0) {
+                        return size;
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * {@code true} si le {@code <a:bodyPr>} LOCAL de la forme ne declare AUCUN autofit
+     * ({@code normAutofit}, {@code noAutofit}, {@code spAutoFit}) et que le premier niveau de
+     * l'heritage (modele puis masque) qui en declare un declare {@code normAutofit}.
+     *
+     * <p>POI ignore cet heritage ({@code getTextAutofit} retombe sur NORMAL) ; or PowerPoint ecrit
+     * toujours le facteur de reduction (fontScale / lnSpcReduction) dans le bodyPr de la
+     * diapositive elle-meme : un bodyPr local vide signifie donc "aucune reduction enregistree",
+     * exactement comme un {@code <a:normAutofit/>} local sans fontScale.
+     * Seules les formes de type placeholder heritent ; un modele/masque introuvable donne
+     * {@code false} (comportement historique conserve).
+     */
+    static boolean isNormAutofitInherited(XSLFTextShape ts) {
+        Object raw = ts.getXmlObject();
+        if (!(raw instanceof CTShape)) {
+            return false;
+        }
+        CTShape sp = (CTShape) raw;
+        CTTextBody txBody = sp.getTxBody();
+        CTTextBodyProperties local = txBody == null ? null : txBody.getBodyPr();
+        if (local == null || local.isSetNormAutofit() || local.isSetNoAutofit() || local.isSetSpAutoFit()) {
+            return false;
+        }
+        if (sp.getNvSpPr() == null || sp.getNvSpPr().getNvPr() == null || !sp.getNvSpPr().getNvPr().isSetPh()) {
+            return false;
+        }
+        CTPlaceholder ph = sp.getNvSpPr().getNvPr().getPh();
+        if (!(ts.getSheet() instanceof XSLFSlide)) {
+            return false;
+        }
+        XSLFSlideLayout layout = ((XSLFSlide) ts.getSheet()).getSlideLayout();
+        if (layout == null) {
+            return false;
+        }
+        Boolean r = autofitDeclaredIn(layout, ph, true);
+        if (r == null && layout.getSlideMaster() != null) {
+            r = autofitDeclaredIn(layout.getSlideMaster(), ph, false);
+        }
+        return Boolean.TRUE.equals(r);
+    }
+
+    /** TRUE = normAutofit, FALSE = noAutofit/spAutoFit, null = rien de declare (ou forme absente). */
+    private static Boolean autofitDeclaredIn(XSLFSheet sheet, CTPlaceholder ph, boolean matchByIdx) {
+        for (XSLFShape shape : sheet.getShapes()) {
+            if (!(shape instanceof XSLFTextShape) || !(shape.getXmlObject() instanceof CTShape)) {
+                continue;
+            }
+            CTShape other = (CTShape) shape.getXmlObject();
+            if (other.getNvSpPr() == null || !other.getNvSpPr().getNvPr().isSetPh()) {
+                continue;
+            }
+            CTPlaceholder oph = other.getNvSpPr().getNvPr().getPh();
+            boolean same;
+            if (matchByIdx && ph.isSetIdx() && oph.isSetIdx()) {
+                same = ph.getIdx() == oph.getIdx();
+            } else {
+                same = placeholderKind(ph).equals(placeholderKind(oph));
+            }
+            if (!same) {
+                continue;
+            }
+            CTTextBody tb = other.getTxBody();
+            CTTextBodyProperties bp = tb == null ? null : tb.getBodyPr();
+            if (bp == null) {
+                return null;
+            }
+            if (bp.isSetNormAutofit()) {
+                return Boolean.TRUE;
+            }
+            if (bp.isSetNoAutofit() || bp.isSetSpAutoFit()) {
+                return Boolean.FALSE;
+            }
+            return null;
+        }
+        return null;
+    }
+
+    /** Famille de placeholder pour l'appariement au masque : titre ou corps (obj/body/sans type). */
+    private static String placeholderKind(CTPlaceholder ph) {
+        if (!ph.isSetType()) {
+            return "body";
+        }
+        String t = ph.getType().toString();
+        return "title".equals(t) || "ctrTitle".equals(t) ? "title" : "body".equals(t) ? "body" : t;
+    }
+
+    /** {@code true} si le {@code <a:bodyPr>} LOCAL de la forme porte un {@code <a:normAutofit>}. */
+    static boolean isNormAutofitDeclaredLocally(XSLFTextShape ts) {
+        return localNormAutofit(ts) != null;
+    }
+
+    private static CTTextNormalAutofit localNormAutofit(XSLFTextShape ts) {
+        Object raw = ts.getXmlObject();
+        if (!(raw instanceof CTShape)) {
+            return null;
+        }
+        CTTextBody txBody = ((CTShape) raw).getTxBody();
+        CTTextBodyProperties bodyPr = txBody == null ? null : txBody.getBodyPr();
+        return bodyPr != null && bodyPr.isSetNormAutofit() ? bodyPr.getNormAutofit() : null;
     }
 
     /**
